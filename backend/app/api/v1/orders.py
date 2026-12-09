@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from sqlalchemy import desc, select
+from sqlalchemy import delete, desc, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import settings
@@ -38,6 +38,18 @@ def load_demo(db: Session = Depends(get_db)):
     db.add(AuditLog(entity_type="SYSTEM", entity_id="demo_seed", action="LOAD_DEMO", detail_json=stats))
     db.commit()
     return stats
+
+
+@router.delete("/reset")
+def reset_orders(db: Session = Depends(get_db)):
+    """Clear imported PO lines, diffs, exceptions, and order snapshots while preserving MDM and rules."""
+    exc_del = db.execute(delete(PoException)).rowcount or 0
+    diff_del = db.execute(delete(PoSnapshotDiff)).rowcount or 0
+    po_del = db.execute(delete(PoLine)).rowcount or 0
+    snap_del = db.execute(delete(UploadSnapshot).where(UploadSnapshot.source_type.in_(["LINE_LEVEL", "NEW_ORDER"]))).rowcount or 0
+    db.add(AuditLog(entity_type="SYSTEM", entity_id="orders_reset", action="RESET_ORDERS", detail_json={"po_deleted": po_del, "exceptions_deleted": exc_del}))
+    db.commit()
+    return {"po_deleted": po_del, "exceptions_deleted": exc_del, "diffs_deleted": diff_del, "snapshots_deleted": snap_del}
 
 
 @router.post("/upload")

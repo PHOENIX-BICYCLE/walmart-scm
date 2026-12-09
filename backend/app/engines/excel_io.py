@@ -26,9 +26,9 @@ MAX_SCAN_COLS = 120
 MAX_HEADER_SCAN_ROWS = 12
 
 LINE_LEVEL_ALIASES: dict[str, list[str]] = {
-    "dept_nbr": ["dept nbr", "dept", "dept #", "department"],
+    "dept_nbr": ["department number", "dept nbr", "dept #", "dept", "department"],
     "po_nbr": ["po nbr", "po #", "po#", "po number", "purchase order"],
-    "po_line_nbr": ["po line number", "po line nbr", "line nbr", "line #", "line number", "po item sl.no.", "seq."],
+    "po_line_nbr": ["po line number", "po line nbr", "line number", "line nbr", "line #", "po item sl.no.", "seq."],
     "po_create_date": ["po create date", "order create date", "create date"],
     "po_type": ["po type", "order type"],
     "item_number": ["item number", "item nbr", "prime item number", "item #", "item"],
@@ -37,14 +37,19 @@ LINE_LEVEL_ALIASES: dict[str, list[str]] = {
     "product_desc": ["product description", "item desc 1", "item description", "item desc", "description"],
     "buyer_name": ["buyer name", "buyer"],
     "qty": [
+        "po item quantity",
         "po item qty",
         "po qty (pieces)",
         "po qty (carton)",
+        "order quantity",
+        "ordered quantity",
+        "item quantity",
         "order unit",
         "order qty",
-        "qty",
         "vnpk order qty",
         "ordered qty",
+        "quantity",
+        "qty",
     ],
     "vnpk_qty": ["vnpk qty", "vnpk"],
     "season": ["season"],
@@ -53,9 +58,16 @@ LINE_LEVEL_ALIASES: dict[str, list[str]] = {
     "loading_port": ["loading port", "ports", "port of loading", "pol", "origin port"],
     "destination": ["destination port", "destination", "whse", "warehouse", "idc destination", "dc name"],
     "whse_nbr": ["whse nbr", "warehouse nbr", "whse #", "dc nbr", "idc#", "vdc#"],
-    "ship_date_orig": ["po ship date (original)", "original ship date", "po ship date", "ship date", "shipdate"],
-    "ship_date_rev": ["po ship date (revised)", "revised ship date", "vendor ship date", "latest ship date"],
-    "instore_date": ["in store date", "in-store/ in-storage date", "instore date", "in-store date", "mabd"],
+    "ship_date_orig": [
+        "original vendor ship date",
+        "po ship date (original)",
+        "original ship date",
+        "po ship date",
+        "ship date",
+        "shipdate",
+    ],
+    "ship_date_rev": ["vendor ship date", "po ship date (revised)", "revised ship date", "latest ship date"],
+    "instore_date": ["in store date", "in-store/ in-storage date", "instore date", "in-store date", "in store date (original)", "mabd"],
     "cargo_ready_date": ["cargo ready date", "crd"],
     "suggested_qty": ["yc 建议", "df 建议", "factory suggested qty", "factory qty", "suggested qty"],
 }
@@ -167,19 +179,24 @@ def match_columns(rows: list[list[Any]], alias_map: dict[str, list[str]]) -> tup
         if len(non_empty) <= 2 and any("do not make any changes" in c for c in non_empty):
             continue
         mapping: dict[str, int] = {}
+        # Pass 1: exact match respecting alias priority order (e.g. 'po line number' beats 'po item sl.no.')
         for field, aliases in alias_map.items():
-            # Pass 1: exact match
-            for c_idx, cell in enumerate(normed):
-                if cell and cell in aliases and field not in mapping:
-                    mapping[field] = c_idx
+            for alias in aliases:
+                hit = next((c_idx for c_idx, cell in enumerate(normed) if cell == alias and c_idx not in mapping.values()), None)
+                if hit is not None:
+                    mapping[field] = hit
                     break
-            # Pass 2: prefix / substring match for annotated headers
-            if field not in mapping:
-                for c_idx, cell in enumerate(normed):
-                    if cell and any(len(a) >= 4 and a in cell for a in aliases):
-                        if c_idx not in mapping.values():
-                            mapping[field] = c_idx
-                            break
+        # Pass 2: substring fallback for annotated headers
+        for field, aliases in alias_map.items():
+            if field in mapping:
+                continue
+            for alias in aliases:
+                if len(alias) < 4:
+                    continue
+                hit = next((c_idx for c_idx, cell in enumerate(normed) if cell and alias in cell and c_idx not in mapping.values()), None)
+                if hit is not None:
+                    mapping[field] = hit
+                    break
         if len(mapping) > len(best_mapping):
             best_row_idx = r_idx
             best_mapping = mapping

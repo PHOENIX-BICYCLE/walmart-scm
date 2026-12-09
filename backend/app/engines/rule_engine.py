@@ -185,6 +185,18 @@ def evaluate_line_exceptions(
             action=f"导出的沃尔玛订单存在空字段（{', '.join(missing_fields)}），请核对原始 Supplier One 页面防漏单后再排柜。",
             payload={"missing_fields": missing_fields},
         )
+    elif po_line.item_number not in ("0", "000000", ""):
+        stale_missing = db.scalars(
+            select(PoException).where(
+                PoException.po_line_id == po_line.id,
+                PoException.exception_type == "MISSING_REQUIRED_FIELD",
+                PoException.status == "OPEN",
+            )
+        ).all()
+        for sm in stale_missing:
+            sm.status = "RESOLVED"
+            sm.resolution_note = "重新导入后缺失字段已补齐，系统自动消除"
+            sm.resolved_at = datetime.now()
 
     # 2. Unexpected Ship Date jump
     if ship_date_jumped:
@@ -249,7 +261,7 @@ def evaluate_line_exceptions(
     # 5. New item premature reorder (before any initial PO for the same SKU is shipped)
     if sku is not None and sku.is_new_item and not po_line.is_intention_order:
         ev = (po_line.event_code or "").upper()
-        is_replen = any(tag in ev for tag in ("POSREP", "OLREP", "REPLEN", "RPWAV"))
+        is_replen = any(tag in ev for tag in ("POSREP", "POSRFP", "OLREP", "REPLEN", "RPWAV"))
         if is_replen:
             shipped_exists = db.scalar(
                 select(PoLine.id).where(
@@ -279,8 +291,16 @@ def evaluate_line_exceptions(
             payload={"missing_fields": ["item_number_placeholder"], "upc": po_line.upc},
         )
 
+    db.flush()
     if created and po_line.status == "RECEIVED":
         po_line.status = "EXCEPTION"
+    elif not created and po_line.status == "EXCEPTION":
+        still_open = db.scalar(
+            select(PoException.id).where(PoException.po_line_id == po_line.id, PoException.status == "OPEN").limit(1)
+        )
+        if still_open is None:
+            po_line.status = "RECEIVED"
+            po_line.dispatch_blocked = False
     return created
 
 

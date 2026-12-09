@@ -64,12 +64,17 @@ def test_parse_69col_banner_and_stale_wps_dimension():
     banner = ["Do not make any changes"] + [""] * 62 + ["Supplier update area"] + [""] * 5
     ws.append(banner)
     headers = [
-        "Dept Nbr", "PO Nbr", "PO Line Number", "PO Create Date (MM/DD/YYYY)", "PO Type",
-        "Item Number", "Product Description", "PO Item Qty", "Event Code", "Destination Port",
-        "PO Ship Date (Original) (MM/DD/YYYY)", "PO Ship Date (Revised) (MM/DD/YYYY)",
-    ] + [f"Extra_{i}" for i in range(57)]
+        "PO Item Sl.No.", "SBU", "Department Number", "PO Nbr", "PO Create Date (MM/DD/YYYY)",
+        "PO Type", "Lead Time", "PO Line Number", "Item Number", "Product Description",
+        "PO Item Quantity", "Event Code", "Destination Port",
+        "Original Vendor Ship Date (MM/DD/YYYY)", "Vendor Ship Date (MM/DD/YYYY)",
+    ] + [f"Extra_{i}" for i in range(54)]
     ws.append(headers)
-    row = ["07", "0130813953", "1", "12/02/2026", 40, "677619099", "20IN CC FOLDING E-BIKE", 86, "POSREPWK16", "STATESBORO-STORAGE", 46461, 46461] + [""] * 57
+    row = [
+        1, "ETS", "7", "0130813953", "12/02/2026",
+        40, 81, 4, "677619099", "20IN CC FOLDING E-BIKE",
+        86, "POSRFPWK16", "STATESBORO-STORAGE", 46461, 46461,
+    ] + [""] * 54
     ws.append(row)
     buf = io.BytesIO()
     wb.save(buf)
@@ -79,6 +84,8 @@ def test_parse_69col_banner_and_stale_wps_dimension():
     assert "LineLevel-New" in variant
     assert len(records) == 1
     assert records[0]["po_nbr"] == "0130813953"
+    assert records[0]["po_line_nbr"] == "4"
+    assert records[0]["dept_nbr"] == "7"
     assert records[0]["qty"] == 86
     assert records[0]["ship_date_latest"] == date(2027, 3, 15)
 

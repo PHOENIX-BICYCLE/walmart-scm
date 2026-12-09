@@ -4,6 +4,7 @@ import {
   Drawer,
   Input,
   Modal,
+  Popconfirm,
   Select,
   Space,
   Switch,
@@ -17,6 +18,7 @@ import type { UploadProps } from 'antd'
 import {
   CheckCircleOutlined,
   CopyOutlined,
+  DeleteOutlined,
   FileSearchOutlined,
   HistoryOutlined,
   SendOutlined,
@@ -246,6 +248,31 @@ export function OrdersPage({
           >
             上传快照与 Diff ({snapshots.length})
           </Button>
+          {orders.length > 0 && (
+            <Popconfirm
+              title="确认清空所有已导入订单、快照与异常？"
+              description="SKU 主数据、Item 映射、港口与规则配置会保留，清空后可重新上传。"
+              okText="确认清空"
+              cancelText="取消"
+              okButtonProps={{ danger: true }}
+              onConfirm={async () => {
+                try {
+                  const res = await api.delete('/orders/reset')
+                  message.success(`已清空 ${res.data.po_deleted} 行订单与 ${res.data.exceptions_deleted} 条异常`)
+                  setSelectedPoIds([])
+                  setSelectedExcIds([])
+                  await fetchAll()
+                  onDataChanged()
+                } catch (err) {
+                  message.error(extractErrorMessage(err, '清空订单失败'))
+                }
+              }}
+            >
+              <Button danger icon={<DeleteOutlined />}>
+                清空订单重导
+              </Button>
+            </Popconfirm>
+          )}
         </Space>
       </div>
 
