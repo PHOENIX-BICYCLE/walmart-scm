@@ -12,6 +12,7 @@ Key upgrades verified against 2026-12-02 YC/DF real factory return sheets:
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any, Protocol
@@ -263,7 +264,7 @@ def _peel_pure_containers(
     pure_units: list[tuple[OrderLineInput, int]] = []
     remainders: list[OrderLineInput] = []
     for ln in lines:
-        if not opts.peel_full_containers or ln.is_accessory_filler or ln.is_locked:
+        if not opts.peel_full_containers or ln.is_accessory_filler:
             remainders.append(ln)
             continue
         std_cap = ln.std_load_40hq or int(math.floor(DEFAULT_HQ_CBM_REF / max(ln.cbm_per_unit * ln.swelling_factor, 0.01)))
@@ -284,6 +285,28 @@ def _peel_pure_containers(
     return pure_units, remainders
 
 
+def _line_qty_bounds(
+    ln: OrderLineInput,
+    opts: SolverOptions,
+    max_dev_pct: float,
+    allow_down_floor: float = 0.65,
+) -> tuple[int, int]:
+    port_dev = opts.port_max_dev_overrides.get(ln.port_code, max_dev_pct)
+    if ln.is_locked:
+        min_q, max_q = ln.orig_qty, ln.orig_qty
+    else:
+        min_q = max(1, int(math.floor(ln.orig_qty * max(allow_down_floor, 1.0 - port_dev))))
+        max_q = max(ln.orig_qty + 5, int(math.ceil(ln.orig_qty * (1.0 + port_dev))))
+        # Give small remainder orders enough room to hit 1 full row if helpful
+        if ln.units_per_row and ln.orig_qty < ln.units_per_row and max_q < ln.units_per_row:
+            max_q = max(max_q, int(math.ceil(ln.units_per_row * 1.1)))
+    sku_cap = opts.sku_max_avail_overrides.get(ln.item_number, ln.max_avail_qty)
+    if sku_cap is not None and not ln.is_locked:
+        max_q = min(max_q, sku_cap)
+        min_q = min(min_q, max_q)
+    return min_q, max_q
+
+
 def _solve_group_cpsat(
     lines: list[OrderLineInput],
     container_type: str,
@@ -292,6 +315,7 @@ def _solve_group_cpsat(
     max_dev_pct: float,
     row_bonus_weight: int,
     allow_down_floor: float = 0.65,
+    time_limit: float = 2.0,
 ) -> list[dict[int, int]] | None:
     """Solve integer container packing + order rounding for a pre-validated port cluster using OR-Tools CP-SAT."""
     main_indices = [i for i, ln in enumerate(lines) if not ln.is_accessory_filler]
@@ -299,29 +323,41 @@ def _solve_group_cpsat(
         return None
 
     lo_s, hi_s, target_s = _bounds_scaled(container_type, opts)
+    bounds: dict[int, tuple[int, int, int]] = {}
+    by_item: dict[str, list[int]] = {}
+    sum_min = 0
+    for i in main_indices:
+        ln = lines[i]
+        min_q, max_q = _line_qty_bounds(ln, opts, max_dev_pct, allow_down_floor)
+        if max_q < min_q:
+            return None
+        w = ln.unit_weight_scaled(container_type, opts.capacity_mode)
+        bounds[i] = (min_q, max_q, w)
+        by_item.setdefault(ln.item_number, []).append(i)
+        sum_min += min_q * w
+
+    sum_max = 0
+    for item_nbr, idxs in by_item.items():
+        cap = opts.sku_max_avail_overrides.get(item_nbr, lines[idxs[0]].max_avail_qty)
+        if cap is not None and len(idxs) > 1 and not any(lines[i].is_locked for i in idxs):
+            sum_max += min(sum(bounds[i][1] for i in idxs), cap) * bounds[idxs[0]][2]
+        else:
+            sum_max += sum(bounds[i][1] * bounds[i][2] for i in idxs)
+
+    # Fast O(n) infeasibility pruning before building the CP-SAT graph
+    if sum_max < num_containers * lo_s or sum_min > num_containers * hi_s:
+        return None
+
     model = cp_model.CpModel()
     q_vars: dict[tuple[int, int], cp_model.IntVar] = {}
     tot_vars: dict[int, cp_model.IntVar] = {}
     penalties: list[Any] = []
+    # Reified modulo across 6+ simultaneous bins slows CP-SAT sharply on bulk multi-month runs
+    use_row_mod = opts.prefer_row_multiples and num_containers <= 5
 
     for i in main_indices:
         ln = lines[i]
-        port_dev = opts.port_max_dev_overrides.get(ln.port_code, max_dev_pct)
-        if ln.is_locked:
-            min_q, max_q = ln.orig_qty, ln.orig_qty
-        else:
-            min_q = max(1, int(math.floor(ln.orig_qty * max(allow_down_floor, 1.0 - port_dev))))
-            max_q = max(ln.orig_qty + 5, int(math.ceil(ln.orig_qty * (1.0 + port_dev))))
-            # Give small remainder orders enough room to hit 1 full row if helpful
-            if ln.units_per_row and ln.orig_qty < ln.units_per_row and max_q < ln.units_per_row:
-                max_q = max(max_q, int(math.ceil(ln.units_per_row * 1.1)))
-        sku_cap = opts.sku_max_avail_overrides.get(ln.item_number, ln.max_avail_qty)
-        if sku_cap is not None and not ln.is_locked:
-            max_q = min(max_q, sku_cap)
-            min_q = min(min_q, max_q)
-        if max_q < min_q:
-            return None
-
+        min_q, max_q, _ = bounds[i]
         t_var = model.new_int_var(min_q, max_q, f"tot_{i}")
         tot_vars[i] = t_var
         row_sum = []
@@ -335,7 +371,7 @@ def _solve_group_cpsat(
                 penalties.append(used * 250)  # Discourage unnecessarily splitting one PO line across bins
 
             # Soft 1.5D row-slice alignment bonus (e.g. multiples of 21, 30, 33, 36)
-            if opts.prefer_row_multiples and ln.units_per_row and ln.units_per_row >= 6 and not ln.is_locked:
+            if use_row_mod and ln.units_per_row and ln.units_per_row >= 6 and not ln.is_locked:
                 rem = model.new_int_var(0, ln.units_per_row - 1, f"rem_{i}_{k}")
                 model.add_modulo_equality(rem, v, ln.units_per_row)
                 not_aligned = model.new_bool_var(f"na_{i}_{k}")
@@ -356,7 +392,7 @@ def _solve_group_cpsat(
     # Per-container capacity constraints + symmetry breaking
     loads: list[cp_model.IntVar] = []
     for k in range(num_containers):
-        terms = [q_vars[(i, k)] * lines[i].unit_weight_scaled(container_type, opts.capacity_mode) for i in main_indices]
+        terms = [q_vars[(i, k)] * bounds[i][2] for i in main_indices]
         load_var = model.new_int_var(lo_s, hi_s, f"load_{k}")
         model.add(sum(terms) == load_var)
         loads.append(load_var)
@@ -367,9 +403,6 @@ def _solve_group_cpsat(
         model.add(loads[k] >= loads[k + 1])
 
     # Shared SKU material availability limit across multiple lines of the same item in this group
-    by_item: dict[str, list[int]] = {}
-    for i in main_indices:
-        by_item.setdefault(lines[i].item_number, []).append(i)
     for item_nbr, idxs in by_item.items():
         cap = opts.sku_max_avail_overrides.get(item_nbr, lines[idxs[0]].max_avail_qty)
         if cap is not None and len(idxs) > 1 and not any(lines[i].is_locked for i in idxs):
@@ -377,7 +410,8 @@ def _solve_group_cpsat(
 
     model.minimize(sum(penalties))
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = 2.0
+    solver.parameters.max_time_in_seconds = max(0.12, time_limit)
+    solver.parameters.relative_gap_limit = 0.03
     solver.parameters.num_search_workers = 4
     status = solver.solve(model)
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
@@ -393,6 +427,62 @@ def _solve_group_cpsat(
         if bin_map:
             allocs.append(bin_map)
     return allocs
+
+
+def _pack_group_heuristic(
+    lines: list[OrderLineInput],
+    container_type: str,
+    num_containers: int,
+    opts: SolverOptions,
+    max_dev_pct: float,
+) -> list[dict[int, int]]:
+    """Fast balanced first-fit fallback so oversized bulk groups never collapse into one mega-container."""
+    lo_s, hi_s, target_s = _bounds_scaled(container_type, opts)
+    bins: list[dict[int, int]] = [{} for _ in range(num_containers)]
+    bin_loads = [0] * num_containers
+    weights = {i: ln.unit_weight_scaled(container_type, opts.capacity_mode) for i, ln in enumerate(lines)}
+    bounds = {i: _line_qty_bounds(ln, opts, max_dev_pct) for i, ln in enumerate(lines)}
+    assigned_tot = {i: ln.orig_qty for i, ln in enumerate(lines)}
+
+    order = sorted(range(len(lines)), key=lambda i: lines[i].orig_qty * weights[i], reverse=True)
+    for i in order:
+        rem = lines[i].orig_qty
+        w = max(1, weights[i])
+        while rem > 0:
+            k = min(range(num_containers), key=lambda b: bin_loads[b])
+            if bin_loads[k] + rem * w <= hi_s or bin_loads[k] >= target_s:
+                take = rem
+            else:
+                take = max(1, min(rem, int((target_s - bin_loads[k]) // w)))
+            bins[k][i] = bins[k].get(i, 0) + take
+            bin_loads[k] += take * w
+            rem -= take
+
+    for k in range(num_containers):
+        if lo_s <= bin_loads[k] <= hi_s:
+            continue
+        for i in sorted(bins[k], key=lambda idx: weights[idx], reverse=True):
+            if lines[i].is_locked:
+                continue
+            w = max(1, weights[i])
+            min_q, max_q = bounds[i]
+            cur_tot = assigned_tot[i]
+            if bin_loads[k] < lo_s and cur_tot < max_q:
+                need = int(math.ceil((target_s - bin_loads[k]) / w))
+                add = min(need, max_q - cur_tot)
+                bins[k][i] += add
+                assigned_tot[i] += add
+                bin_loads[k] += add * w
+            elif bin_loads[k] > hi_s and cur_tot > min_q and bins[k][i] > 1:
+                excess = int(math.ceil((bin_loads[k] - target_s) / w))
+                sub = min(excess, cur_tot - min_q, bins[k][i] - 1)
+                bins[k][i] -= sub
+                assigned_tot[i] -= sub
+                bin_loads[k] -= sub * w
+            if lo_s <= bin_loads[k] <= hi_s:
+                break
+
+    return [b for b in bins if b]
 
 
 def _build_unit(
@@ -594,8 +684,10 @@ def _solve_single_strategy(
         k = f"{ln.po_line_id or ln.po_nbr}:{ln.item_number}"
         orig_totals[k] = orig_totals.get(k, 0) + ln.orig_qty
 
+    prepared_parts: list[tuple[str, str, str, set[str], list[list[OrderLineInput]]]] = []
     for (market, factory_code, loading_port, _origin_country), part_lines in sorted(partitions.items()):
         split_pos: set[str] = set()
+        part_groups: list[list[OrderLineInput]] = []
         for window_cluster in _cluster_by_ship_window(part_lines, opts.ship_window_days):
             by_port: dict[str, list[OrderLineInput]] = {}
             for ln in window_cluster:
@@ -611,96 +703,125 @@ def _solve_single_strategy(
                 if rems:
                     rem_by_port[pcode] = rems
 
-            merged_groups = _pair_underfilled_port_buckets(market, factory_code, rem_by_port, pair_rules, opts, allow_approval_pairs)
-            for grp in merged_groups:
-                fillers = [ln for ln in grp if ln.is_accessory_filler]
-                mains = [ln for ln in grp if not ln.is_accessory_filler]
-                if not mains:
-                    # Try attaching accessory-only items to an existing container at the same port
-                    attached = False
-                    for u in units:
-                        if u.factory_code == factory_code and u.loading_port == loading_port and grp[0].port_code in u.port_codes:
-                            for fl in fillers:
-                                u.items.append(PlannedAlloc(fl, fl.orig_qty, u.planned_ship_date, fl.instore_date, format_item_packing_note(fl.orig_qty, None, True)))
-                                u.total_qty += fl.orig_qty
-                                u.total_cbm = round(u.total_cbm + fl.orig_qty * fl.cbm_per_unit * fl.swelling_factor, 3)
-                                u.packing_summary += f" | {fl.product_desc[:20]}: 配件尾缝放置（{fl.orig_qty} 件）"
-                            attached = True
-                            break
-                    if not attached:
+            part_groups.extend(_pair_underfilled_port_buckets(market, factory_code, rem_by_port, pair_rules, opts, allow_approval_pairs))
+        prepared_parts.append((market, factory_code, loading_port, split_pos, part_groups))
+
+    total_groups = sum(len(pg) for _, _, _, _, pg in prepared_parts)
+    deadline = time.monotonic() + (16.0 if total_groups <= 8 else 8.0)
+    remaining_groups = total_groups
+
+    for _market, factory_code, loading_port, split_pos, merged_groups in prepared_parts:
+        for grp in merged_groups:
+            remaining_groups = max(1, remaining_groups - 1)
+            fillers = [ln for ln in grp if ln.is_accessory_filler]
+            mains = [ln for ln in grp if not ln.is_accessory_filler]
+            if not mains:
+                # Try attaching accessory-only items to an existing container at the same port
+                attached = False
+                for u in units:
+                    if u.factory_code == factory_code and u.loading_port == loading_port and grp[0].port_code in u.port_codes:
                         for fl in fillers:
-                            unassigned.append({"po_nbr": fl.po_nbr, "item_number": fl.item_number, "destination": fl.destination, "orig_qty": fl.orig_qty, "reason": "仅剩小配件，缺少同港整车主柜搭载"})
-                    continue
+                            u.items.append(PlannedAlloc(fl, fl.orig_qty, u.planned_ship_date, fl.instore_date, format_item_packing_note(fl.orig_qty, None, True)))
+                            u.total_qty += fl.orig_qty
+                            u.total_cbm = round(u.total_cbm + fl.orig_qty * fl.cbm_per_unit * fl.swelling_factor, 3)
+                            u.packing_summary += f" | {fl.product_desc[:20]}: 配件尾缝放置（{fl.orig_qty} 件）"
+                        attached = True
+                        break
+                if not attached:
+                    for fl in fillers:
+                        unassigned.append({"po_nbr": fl.po_nbr, "item_number": fl.item_number, "destination": fl.destination, "orig_qty": fl.orig_qty, "reason": "仅剩小配件，缺少同港整车主柜搭载"})
+                continue
 
-                hq_load = _group_load(mains, "40HQ", opts.capacity_mode)
-                hq_ref = DEFAULT_HQ_CBM_REF if opts.capacity_mode == "BOOKING_CBM" else 1.0
-                est_hq = max(1, int(round(hq_load / hq_ref)))
-                candidates: list[tuple[str, int]] = []
-                if allow_40gp:
-                    gp_load = _group_load(mains, "40GP", opts.capacity_mode)
-                    gp_ref = DEFAULT_GP_CBM_REF if opts.capacity_mode == "BOOKING_CBM" else 1.0
-                    if 0.65 <= gp_load / gp_ref <= 1.08:
-                        candidates.append(("40GP", 1))
-                for n in dict.fromkeys([est_hq, max(1, est_hq - 1), est_hq + 1]):
-                    candidates.append(("40HQ", n))
+            hq_load = _group_load(mains, "40HQ", opts.capacity_mode)
+            hq_ref = DEFAULT_HQ_CBM_REF if opts.capacity_mode == "BOOKING_CBM" else 1.0
+            est_hq = max(1, int(round(hq_load / hq_ref)))
+            candidates: list[tuple[str, int]] = []
+            if allow_40gp:
+                gp_load = _group_load(mains, "40GP", opts.capacity_mode)
+                gp_ref = DEFAULT_GP_CBM_REF if opts.capacity_mode == "BOOKING_CBM" else 1.0
+                if 0.65 <= gp_load / gp_ref <= 1.08:
+                    candidates.append(("40GP", 1))
+            for n in dict.fromkeys([est_hq, max(1, est_hq - 1), est_hq + 1]):
+                candidates.append(("40HQ", n))
 
-                solved_bins = None
-                chosen_type = "40HQ"
+            solved_bins = None
+            chosen_type = "40HQ"
+            used_heuristic = False
+            time_left = deadline - time.monotonic()
+            if time_left > 0.05:
+                call_limit = 2.0 if total_groups <= 6 else min(0.8, max(0.15, time_left / remaining_groups))
                 for dev_try in (max_dev_pct, min(0.65, max_dev_pct + 0.18)):
                     for c_type, n_cnt in candidates:
-                        res = _solve_group_cpsat(mains, c_type, n_cnt, opts, max_dev_pct=dev_try, row_bonus_weight=row_bonus_weight)
+                        if time.monotonic() >= deadline and total_groups > 6:
+                            break
+                        res = _solve_group_cpsat(
+                            mains,
+                            c_type,
+                            n_cnt,
+                            opts,
+                            max_dev_pct=dev_try,
+                            row_bonus_weight=row_bonus_weight,
+                            time_limit=call_limit,
+                        )
                         if res is not None:
                             solved_bins = res
                             chosen_type = c_type
                             break
-                    if solved_bins is not None:
+                    if solved_bins is not None or (time.monotonic() >= deadline and total_groups > 6):
                         break
 
-                if solved_bins is None:
-                    # Keep transparent tail/underfilled bucket visible to planner instead of silently dropping orders
-                    if hq_load / hq_ref < 0.5 and strategy_code != "CLEAR_BACKLOG":
-                        for ln in grp:
-                            unassigned.append({
-                                "po_nbr": ln.po_nbr,
-                                "item_number": ln.item_number,
-                                "destination": ln.destination,
-                                "orig_qty": ln.orig_qty,
-                                "reason": f"同港尾量不足半柜（约 {hq_load / hq_ref:.2f} 个 40HQ），建议暂留待下批拼柜或切换「存量全清」",
-                            })
-                    else:
-                        pairs = [(ln, ln.orig_qty) for ln in mains] + [(fl, fl.orig_qty) for fl in fillers]
-                        unit = _build_unit(seq, "40GP" if (allow_40gp and hq_load / hq_ref < 0.88) else "40HQ", pairs, False, opts, pair_rules, ports_by_code)
-                        unit.violations.append("当前偏差/锁定/物料上限约束下无法自动凑满整柜，已按原数生成待人工微调柜")
-                        units.append(unit)
-                        seq += 1
-                    continue
+            if solved_bins is None and est_hq >= 2:
+                solved_bins = _pack_group_heuristic(mains, "40HQ", est_hq, opts, max_dev_pct=max_dev_pct)
+                chosen_type = "40HQ"
+                used_heuristic = True
 
-                # Flag POs distributed across >1 distinct container bin
-                po_bin_indices: dict[str, set[int]] = {}
-                for b_idx, b in enumerate(solved_bins):
-                    for idx in b:
-                        po_bin_indices.setdefault(mains[idx].po_nbr, set()).add(b_idx)
-                for po_nbr, bset in po_bin_indices.items():
-                    if len(bset) > 1:
-                        split_pos.add(po_nbr)
-
-                created_here: list[PlannedUnit] = []
-                for b_idx, b in enumerate(solved_bins):
-                    pairs: list[tuple[OrderLineInput, int]] = []
-                    for idx, qty in b.items():
-                        ln = mains[idx]
-                        ln_flagged = OrderLineInput(**{**ln.__dict__, "needs_po_split": ln.needs_po_split or (ln.po_nbr in split_pos)})
-                        pairs.append((ln_flagged, qty))
-                    if b_idx == len(solved_bins) - 1 and fillers:
-                        for fl in fillers:
-                            pairs.append((fl, fl.orig_qty))
-                    u = _build_unit(seq, chosen_type, pairs, len(pairs) == 1 and not pairs[0][0].is_accessory_filler, opts, pair_rules, ports_by_code)
-                    created_here.append(u)
-                    units.append(u)
+            if solved_bins is None:
+                # Keep transparent tail/underfilled bucket visible to planner instead of silently dropping orders
+                if hq_load / hq_ref < 0.5 and strategy_code != "CLEAR_BACKLOG":
+                    for ln in grp:
+                        unassigned.append({
+                            "po_nbr": ln.po_nbr,
+                            "item_number": ln.item_number,
+                            "destination": ln.destination,
+                            "orig_qty": ln.orig_qty,
+                            "reason": f"同港尾量不足半柜（约 {hq_load / hq_ref:.2f} 个 40HQ），建议暂留待下批拼柜或切换「存量全清」",
+                        })
+                else:
+                    pairs = [(ln, ln.orig_qty) for ln in mains] + [(fl, fl.orig_qty) for fl in fillers]
+                    unit = _build_unit(seq, "40GP" if (allow_40gp and hq_load / hq_ref < 0.88) else "40HQ", pairs, False, opts, pair_rules, ports_by_code)
+                    unit.violations.append("当前偏差/锁定/物料上限约束下无法自动凑满整柜，已按原数生成待人工微调柜")
+                    units.append(unit)
                     seq += 1
+                continue
 
-                if any(u.requires_mini_approval for u in created_here):
-                    warnings.append(f"{factory_code}/{loading_port} 含需 Mini 书面 Approval 的特殊跨港拼柜，订舱前请留存审批邮件。")
+            # Flag POs distributed across >1 distinct container bin
+            po_bin_indices: dict[str, set[int]] = {}
+            for b_idx, b in enumerate(solved_bins):
+                for idx in b:
+                    po_bin_indices.setdefault(mains[idx].po_nbr, set()).add(b_idx)
+            for po_nbr, bset in po_bin_indices.items():
+                if len(bset) > 1:
+                    split_pos.add(po_nbr)
+
+            created_here: list[PlannedUnit] = []
+            for b_idx, b in enumerate(solved_bins):
+                pairs: list[tuple[OrderLineInput, int]] = []
+                for idx, qty in b.items():
+                    ln = mains[idx]
+                    ln_flagged = OrderLineInput(**{**ln.__dict__, "needs_po_split": ln.needs_po_split or (ln.po_nbr in split_pos)})
+                    pairs.append((ln_flagged, qty))
+                if b_idx == len(solved_bins) - 1 and fillers:
+                    for fl in fillers:
+                        pairs.append((fl, fl.orig_qty))
+                u = _build_unit(seq, chosen_type, pairs, len(pairs) == 1 and not pairs[0][0].is_accessory_filler, opts, pair_rules, ports_by_code)
+                if used_heuristic and u.fill_status != "OPTIMAL":
+                    u.violations.append("大批量快速均衡初排（建议缩小船期范围后精算，或行内微调）")
+                created_here.append(u)
+                units.append(u)
+                seq += 1
+
+            if any(u.requires_mini_approval for u in created_here):
+                warnings.append(f"{factory_code}/{loading_port} 含需 Mini 书面 Approval 的特殊跨港拼柜，订舱前请留存审批邮件。")
 
         if split_pos:
             warnings.append(f"涉及大单拆多柜的 PO（建议评估是否拆分新 PO 号）：{', '.join(sorted(split_pos))}")

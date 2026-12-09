@@ -65,6 +65,8 @@ export function ContainerWorkbenchPage({
   const [includeSettled, setIncludeSettled] = useState(false)
   const [maxDevPct, setMaxDevPct] = useState(35)
   const [shipWindowDays, setShipWindowDays] = useState(14)
+  const [shipDateFrom, setShipDateFrom] = useState('')
+  const [shipDateTo, setShipDateTo] = useState('')
 
   // Sanitized NL helper
   const [nlText, setNlText] = useState('')
@@ -80,7 +82,8 @@ export function ContainerWorkbenchPage({
   useEffect(() => {
     if (preselectedFactory) setFactoryCode(preselectedFactory)
     if (preselectedMarket) setMarket(preselectedMarket)
-  }, [preselectedFactory, preselectedMarket])
+    if (preselectedPoIds.length > 0) setAutoIncludeUnsettled(false)
+  }, [preselectedFactory, preselectedMarket, preselectedPoIds.length])
 
   const loadBatchDetail = useCallback(async (id: number) => {
     try {
@@ -131,22 +134,28 @@ export function ContainerWorkbenchPage({
   const handleSolve = async () => {
     setSolving(true)
     try {
-      const res = await api.post<ContainerBatchDetail>('/containers/solve', {
-        title,
-        market,
-        factory_code: factoryCode,
-        po_line_ids: preselectedPoIds,
-        auto_include_unsettled: autoIncludeUnsettled,
-        capacity_mode: capacityMode,
-        prefer_row_multiples: preferRows,
-        peel_full_containers: peelFull,
-        max_dev_pct: maxDevPct / 100,
-        ship_window_days: shipWindowDays,
-        include_settled: includeSettled,
-        sku_max_avail_overrides: nlOverrides.sku_max_avail_overrides || {},
-        port_max_dev_overrides: nlOverrides.port_max_dev_overrides || {},
-        extra_locked_event_codes: nlOverrides.extra_locked_event_codes || [],
-      })
+      const res = await api.post<ContainerBatchDetail>(
+        '/containers/solve',
+        {
+          title,
+          market,
+          factory_code: factoryCode,
+          po_line_ids: preselectedPoIds,
+          auto_include_unsettled: autoIncludeUnsettled,
+          capacity_mode: capacityMode,
+          prefer_row_multiples: preferRows,
+          peel_full_containers: peelFull,
+          max_dev_pct: maxDevPct / 100,
+          ship_window_days: shipWindowDays,
+          ship_date_from: shipDateFrom || null,
+          ship_date_to: shipDateTo || null,
+          include_settled: includeSettled,
+          sku_max_avail_overrides: nlOverrides.sku_max_avail_overrides || {},
+          port_max_dev_overrides: nlOverrides.port_max_dev_overrides || {},
+          extra_locked_event_codes: nlOverrides.extra_locked_event_codes || [],
+        },
+        { timeout: 180000 },
+      )
       setActiveBatch(res.data)
       setActivePlanId(res.data.selected_plan_id ?? res.data.plans[0]?.id ?? null)
       const listRes = await api.get<ContainerBatchSummary[]>('/containers/batches')
@@ -318,6 +327,14 @@ export function ContainerWorkbenchPage({
             <Slider min={5} max={60} value={maxDevPct} onChange={setMaxDevPct} />
           </div>
 
+          <div>
+            <div style={{ fontSize: 12, color: 'var(--ink-600)', marginBottom: 4 }}>船期范围筛选（推荐按半月/月分批精算）</div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+              <Input type="date" size="small" value={shipDateFrom} onChange={(e) => setShipDateFrom(e.target.value)} aria-label="船期起" />
+              <Input type="date" size="small" value={shipDateTo} onChange={(e) => setShipDateTo(e.target.value)} aria-label="船期止" />
+            </div>
+          </div>
+
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5 }}>
             <span>同柜船期窗口（天）</span>
             <InputNumber size="small" min={1} max={60} value={shipWindowDays} onChange={(v) => setShipWindowDays(v || 14)} style={{ width: 78 }} />
@@ -390,7 +407,13 @@ export function ContainerWorkbenchPage({
       <div>
         {!activeBatch || !activePlan ? (
           <div className="scm-panel" style={{ padding: '72px 24px', textAlign: 'center' }}>
-            <Empty description="请在左侧选择工厂与参数，点击「生成 3 套最优拼柜方案」" />
+            <Empty
+              description={
+                <span>
+                  两种用法：① 在左侧选定工厂与<b>船期范围</b>（如 2–4 周）直接求解；② 在「收单与异常」勾选指定 PO 后点击「送入智能算柜」
+                </span>
+              }
+            />
           </div>
         ) : (
           <>

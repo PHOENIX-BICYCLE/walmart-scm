@@ -237,6 +237,8 @@ class SolveContainerRequest(BaseModel):
     peel_full_containers: bool = True
     max_dev_pct: float = Field(default=0.35, ge=0.0, le=1.0)
     ship_window_days: int | None = Field(default=None, ge=1, le=90)
+    ship_date_from: date | None = None
+    ship_date_to: date | None = None
     include_settled: bool = False
     sku_max_avail_overrides: dict[str, int] = {}
     port_max_dev_overrides: dict[str, float] = {}

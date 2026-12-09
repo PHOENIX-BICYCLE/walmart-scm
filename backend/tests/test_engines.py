@@ -207,3 +207,13 @@ def test_ai_gateway_sanitization_and_nl_parser():
     assert ov["port_max_dev_overrides"]["STATESBORO_40"] == 0.15
     assert ov["ship_window_days"] == 21
     assert ov["sku_max_avail_overrides"]["677619099"] == 100
+
+
+def test_normalize_factory_avoids_bicycle_substring():
+    from app.engines.rule_engine import normalize_factory
+
+    assert normalize_factory("Shanghai Phoenix Bicycle (Jiangsu) Co., Ltd. )", default="DF") == "DF"
+    assert normalize_factory("Shanghai Phoenix Bicycle (Jiangsu) Co., Ltd. )", default="YC") == "YC"
+    assert normalize_factory("YC 悦驰厂", default="DF") == "YC"
+    assert normalize_factory("DF-丹凤", default="YC") == "DF"
+

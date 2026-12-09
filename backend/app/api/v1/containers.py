@@ -242,6 +242,10 @@ def solve_containers(req: SolveContainerRequest, db: Session = Depends(get_db)):
         )
         if fac in ("YC", "DF"):
             stmt = stmt.where(PoLine.factory_code == fac)
+        if req.ship_date_from is not None:
+            stmt = stmt.where(PoLine.ship_date_latest >= req.ship_date_from)
+        if req.ship_date_to is not None:
+            stmt = stmt.where(PoLine.ship_date_latest <= req.ship_date_to)
         for p in db.scalars(stmt).all():
             if not p.is_settled or req.include_settled or not req.po_line_ids:
                 selected_pos.setdefault(p.id, p)
@@ -258,7 +262,7 @@ def solve_containers(req: SolveContainerRequest, db: Session = Depends(get_db)):
     )
     po_list = [p for pid, p in selected_pos.items() if pid not in blocked_fcl_ids and p.qty_latest > 0]
     if not po_list:
-        raise HTTPException(status_code=400, detail="没有符合算柜条件的待排订单行（请先上传订单或加载演示数据）。")
+        raise HTTPException(status_code=400, detail="没有符合算柜条件的待排订单行（请放宽船期/工厂筛选，或先上传订单）。")
 
     skus_by_id = {s.id: s for s in db.scalars(select(SkuMaster)).all()}
     ports = db.scalars(select(PortWarehouse)).all()
@@ -306,7 +310,7 @@ def solve_containers(req: SolveContainerRequest, db: Session = Depends(get_db)):
         market=mkt,
         factory_code=fac,
         capacity_mode=opts.capacity_mode,
-        params_json=req.model_dump(),
+        params_json=req.model_dump(mode="json"),
         status="SOLVED",
     )
     db.add(batch)

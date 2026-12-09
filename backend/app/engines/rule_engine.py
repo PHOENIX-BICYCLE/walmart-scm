@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime
 from typing import Any
 
@@ -44,7 +45,12 @@ def normalize_factory(raw: str | None, default: str = "DF") -> str:
         return default
     cleaned = str(raw).strip().upper()
     for alias, code in FACTORY_ALIASES.items():
-        if alias.upper() in cleaned:
+        al = alias.upper()
+        if al.isascii():
+            # Prevent substring false positives like 'YC' matching inside 'BICYCLE'
+            if re.search(rf"(?<![A-Z]){re.escape(al)}(?![A-Z])", cleaned):
+                return code
+        elif al in cleaned:
             return code
     return default
 
