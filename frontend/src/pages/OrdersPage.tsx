@@ -220,7 +220,7 @@ export function OrdersPage({
           <Select
             value={uploadType}
             onChange={setUploadType}
-            style={{ width: 230 }}
+            style={{ width: 275 }}
             options={[
               { value: 'LINE_LEVEL', label: 'Supplier One Line_Level (69/38列)' },
               { value: 'NEW_ORDER', label: 'Mini 无 PO 意向单 / New Order' },

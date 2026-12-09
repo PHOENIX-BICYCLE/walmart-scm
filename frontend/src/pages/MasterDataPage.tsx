@@ -193,7 +193,7 @@ export function MasterDataPage({ onDataChanged }: { onDataChanged: () => void })
                       <Switch checked={r.value_json} onChange={(v) => updateSysRule(r.rule_key, v)} />
                     ) : (
                       <Select
-                        style={{ width: 190 }}
+                        style={{ width: 232, flexShrink: 0 }}
                         value={Number(r.value_json)}
                         onChange={(v) => updateSysRule(r.rule_key, v)}
                         options={[
@@ -212,20 +212,21 @@ export function MasterDataPage({ onDataChanged }: { onDataChanged: () => void })
                   size="small"
                   rowKey="rule_key"
                   pagination={false}
+                  scroll={{ x: 760 }}
                   dataSource={otherRules}
                   columns={[
-                    { title: '分类', dataIndex: 'category', width: 120, render: (v: string) => <Tag>{v}</Tag> },
-                    { title: '规则名称', dataIndex: 'label', width: 280 },
+                    { title: '分类', dataIndex: 'category', width: 112, render: (v: string) => <Tag>{v}</Tag> },
+                    { title: '规则名称', dataIndex: 'label', width: 215 },
                     {
                       title: '当前配置',
                       dataIndex: 'value_json',
-                      width: 280,
+                      width: 225,
                       className: 'num',
                       render: (v: unknown, r) =>
                         r.rule_key === 'default_capacity_mode' ? (
                           <Select
                             size="small"
-                            style={{ width: 200 }}
+                            style={{ width: 205 }}
                             value={String(v)}
                             onChange={(nv) => updateSysRule(r.rule_key, nv)}
                             options={[
@@ -234,7 +235,7 @@ export function MasterDataPage({ onDataChanged }: { onDataChanged: () => void })
                             ]}
                           />
                         ) : (
-                          <code style={{ fontSize: 11.5 }}>{JSON.stringify(v)}</code>
+                          <code style={{ fontSize: 11, wordBreak: 'break-all', whiteSpace: 'pre-wrap' }}>{JSON.stringify(v)}</code>
                         ),
                     },
                     { title: '说明', dataIndex: 'description' },

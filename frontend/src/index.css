@@ -83,10 +83,11 @@ body,
 
 .scm-brand-title {
   color: #f8fafc;
-  font-size: 14.5px;
+  font-size: 13.5px;
   font-weight: 600;
   line-height: 1.25;
-  letter-spacing: 0.01em;
+  white-space: nowrap;
+  letter-spacing: 0;
 }
 
 .scm-brand-sub {
@@ -324,8 +325,8 @@ body,
 /* Workbench Split */
 .workbench-grid {
   display: grid;
-  grid-template-columns: 320px minmax(0, 1fr);
-  gap: 16px;
+  grid-template-columns: 286px minmax(0, 1fr);
+  gap: 14px;
   align-items: start;
 }
 

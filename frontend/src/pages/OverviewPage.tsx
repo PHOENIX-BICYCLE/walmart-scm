@@ -65,10 +65,11 @@ export function OverviewPage({
       series: [
         {
           type: 'pie',
-          radius: ['52%', '76%'],
+          radius: ['44%', '74%'],
           center: ['50%', '43%'],
           itemStyle: { borderColor: '#fff', borderWidth: 2 },
-          label: { show: true, formatter: '{d}%', fontSize: 12 },
+          label: { show: true, position: 'inside', color: '#ffffff', fontWeight: 600, formatter: '{d}%', fontSize: 12 },
+          labelLine: { show: false },
           data: items,
         },
       ],

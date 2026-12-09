@@ -675,13 +675,13 @@ def _solve_single_strategy(
                         seq += 1
                     continue
 
-                # Flag PO lines distributed across >1 bin
-                line_bin_counts: dict[str, int] = {}
-                for b in solved_bins:
+                # Flag POs distributed across >1 distinct container bin
+                po_bin_indices: dict[str, set[int]] = {}
+                for b_idx, b in enumerate(solved_bins):
                     for idx in b:
-                        line_bin_counts[mains[idx].po_nbr] = line_bin_counts.get(mains[idx].po_nbr, 0) + 1
-                for po_nbr, cnt in line_bin_counts.items():
-                    if cnt > 1 or po_nbr in split_pos:
+                        po_bin_indices.setdefault(mains[idx].po_nbr, set()).add(b_idx)
+                for po_nbr, bset in po_bin_indices.items():
+                    if len(bset) > 1:
                         split_pos.add(po_nbr)
 
                 created_here: list[PlannedUnit] = []

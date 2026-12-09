@@ -170,6 +170,8 @@ def test_isolation_conservative_rules_and_approval_flags():
         assert u.loading_port == "SHANGHAI"
     acc_allocs = [it for u in df_units for it in u.items if it.line.is_accessory_filler]
     assert len(acc_allocs) == 1 and acc_allocs[0].qty == 50
+    df_storage_unit = next(u for u in df_units if "HOUSTON_40" in u.port_codes)
+    assert df_storage_unit.needs_po_split is False
 
 
 def test_ai_gateway_sanitization_and_nl_parser():
