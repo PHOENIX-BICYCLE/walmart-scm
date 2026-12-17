@@ -1,0 +1,41 @@
+# Python cache, tests & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Frontend dependencies & build outputs
+frontend/node_modules/
+node_modules/
+frontend/dist/
+frontend/.vite/
+*.local
+
+# Runtime databases, temporary uploads, logs & secrets
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+backend/data/*.db*
+backend/data/uploads/
+uploads/
+*.log
+.env
+.env.*
+*.pem
+*.key
+
+# OS & editor temporary files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+~$*
+
+# Keep baseline source Excel files in private repo
+!backend/data/source/
+!backend/data/source/**
