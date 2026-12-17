@@ -323,30 +323,28 @@ def test_confidential_and_document_boundaries(client):
     assert d["cards"][0]["card_type"] == "error"
 
 
-def test_llm_config_permissions_and_secret(client):
-    cfg = ok(client.get(API + "llm-config", headers={"X-Role": "ops_tang"}))
+@pytest.mark.parametrize("role", ["doc_gan", "doc_he", "factory_yc", "factory_df"])
+def test_llm_config_read_only(client, role):
+    headers = {"X-Role": role}
+    r = client.post(
+        API + "llm-config",
+        headers=headers,
+        json={"mode": "external", "base_url": "https://x.example/v1", "model": "m"},
+    )
+    assert r.status_code == 403
+    assert r.json()["detail"] == "仅业务运营、锁单审批人与管理层可修改模型设置"
+    assert ok(client.get(API + "llm-config", headers=headers))["mode"] == "local"
+
+
+@pytest.mark.parametrize("role", ["ops_tang", "approver_mini", "exec_boss"])
+def test_llm_config_permissions_and_secret(client, role):
+    cfg = ok(client.get(API + "llm-config", headers={"X-Role": role}))
     assert cfg == {"mode": "local", "base_url": "", "model": "", "has_api_key": False}
-    assert (
-        client.post(
-            API + "llm-config",
-            headers={"X-Role": "ops_tang"},
-            json={"mode": "local", "base_url": "", "model": ""},
-        ).status_code
-        == 403
-    )
-    assert (
-        client.post(
-            API + "llm-config",
-            headers={"X-Role": "exec_boss"},
-            json={"mode": "external", "base_url": "https://x.example/v1", "model": "m"},
-        ).status_code
-        == 403
-    )
     # invalid inputs
     assert (
         client.post(
             API + "llm-config",
-            headers={"X-Role": "approver_mini"},
+            headers={"X-Role": role},
             json={"mode": "magic", "base_url": "", "model": ""},
         ).status_code
         == 422
@@ -354,14 +352,14 @@ def test_llm_config_permissions_and_secret(client):
     assert (
         client.post(
             API + "llm-config",
-            headers={"X-Role": "approver_mini"},
+            headers={"X-Role": role},
             json={"mode": "external", "base_url": "", "model": "m"},
         ).status_code
         == 422
     )
     r = client.post(
         API + "llm-config",
-        headers={"X-Role": "approver_mini"},
+        headers={"X-Role": role},
         json={"mode": "local", "base_url": "https://llm.example/v1", "model": "demo-model", "api_key": "sk-super-secret-123"},
     )
     assert r.status_code == 200
@@ -375,15 +373,15 @@ def test_llm_config_permissions_and_secret(client):
     # omitted api_key keeps the stored key
     r = client.post(
         API + "llm-config",
-        headers={"X-Role": "approver_mini"},
+        headers={"X-Role": role},
         json={"mode": "local", "base_url": "https://llm.example/v1", "model": "demo-model"},
     )
     assert r.status_code == 200 and r.json()["has_api_key"] is True
-    assert "sk-super-secret-123" not in ok(client.get(API + "llm-config", headers={"X-Role": "approver_mini"}))
+    assert "sk-super-secret-123" not in client.get(API + "llm-config", headers={"X-Role": role}).text
     # empty string clears the key
     r = client.post(
         API + "llm-config",
-        headers={"X-Role": "approver_mini"},
+        headers={"X-Role": role},
         json={"mode": "local", "base_url": "https://llm.example/v1", "model": "demo-model", "api_key": ""},
     )
     assert r.status_code == 200 and r.json()["has_api_key"] is False

@@ -37,7 +37,7 @@ export const LlmConfigModal: React.FC<LlmConfigModalProps> = ({
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [clearKey, setClearKey] = useState(false);
 
-  const canEdit = role === 'approver_mini';
+  const canEdit = role === 'ops_tang' || role === 'approver_mini' || role === 'exec_boss';
 
   useEffect(() => {
     if (!open) return;
@@ -132,8 +132,7 @@ export const LlmConfigModal: React.FC<LlmConfigModalProps> = ({
           <div className="modal-notice warning">
             <Lock size={15} />
             <span>
-              当前角色为只读视图。仅 <strong>锁单审批人</strong>{' '}
-              可修改模型配置，您可在左侧角色切换器切换至锁单审批人后保存。
+              当前角色为只读视图。仅业务运营、锁单审批人与管理层可修改模型设置。
             </span>
           </div>
         )}

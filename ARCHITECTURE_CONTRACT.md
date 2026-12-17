@@ -63,7 +63,7 @@ type Config = {mode:"local"|"external",base_url:string,model:string,has_api_key:
 |GET /sessions?role=...|当前角色|{sessions:Session[]}，按 updated_at 降序|
 |GET /sessions/{id}?role=...|id 是 session_id|{session:Session,messages:Message[]}，按时间升序，助手消息含 reply|
 |GET /llm-config|X-Role|Config，初始 local，空 base_url/model、has_api_key=false|
-|POST /llm-config|X-Role 为 approver_mini，{mode:"local"或"external",base_url:string,model:string,api_key?:string}，省略保留、空串清除|Config，密钥绝不回传|
+|POST /llm-config|X-Role 仅限 ops_tang、approver_mini、exec_boss，其他角色返回 403，{mode:"local"或"external",base_url:string,model:string,api_key?:string}，省略保留、空串清除|Config，密钥绝不回传|
 
 决策卡 1–3 个选项，无需选择的回执和表格 options=[]。抽屉 detail.data={title,table}，packing.data={batch_id,options,selected_index}（options 用 core.solve 完整数组），tower.data={rows,risks}，feishu.data={events}。选项 id 使用字符串。动作示例 `{"action_id":"lock-260","label":"审批并锁单","style":"primary","endpoint_action":"lock","requires_role":"approver_mini","payload":{"batch_id":260,"plan_id":1,"version":1,"option_id":"balanced"}}`。服务端按白名单分发并重新查权限和版本，禁止反射调用或信任客户端金额。transition 动作直接用下表 action 字符串，其他建议 solve、allocate、inspect、decide、mail、export。前端按服务端返回的 endpoint_action 透传，未知卡也渲染通用字段。LLM 只做意图解析和文案，不生成核销量或调用写接口。外部模式仅允许发送脱敏后结构化白名单，不传文件、任意聊天原文或 Agent 1 特征。
 
