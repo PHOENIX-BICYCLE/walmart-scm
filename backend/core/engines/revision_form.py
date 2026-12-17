@@ -445,8 +445,8 @@ def build_email_and_eml(
         greeting = "Dear Thadcha / Walmart CA Team,"
         to_addr = "ca-replenishment@walmart.example.com"
     else:
-        to_label = "Mini / Sandy (Walmart US D07)"
-        greeting = "Dear Mini / Sandy,"
+        to_label = "Walmart US D07 审批团队"
+        greeting = "Dear Walmart US D07 Approval Team,"
         to_addr = "us-d07-approval@walmart.example.com"
 
     if source_kind == "ORIGIN_MISMATCH":

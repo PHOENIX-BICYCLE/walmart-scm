@@ -35,7 +35,7 @@ import { LlmConfigModal } from './components/LlmConfigModal';
 import { MarkdownLite } from './components/MarkdownLite';
 import { Sidebar } from './components/Sidebar';
 import { ToolTracesBar } from './components/ToolTracesBar';
-import { ROLE_MAP } from './types';
+import { formatBatchStatus, ROLE_MAP } from './types';
 import type {
   Action,
   DecisionCardTable,
@@ -1016,7 +1016,7 @@ export const App: React.FC = () => {
                             <Bell size={13} />
                             <span>
                               飞书协同已推送：{feishuEv.action}（批次 #
-                              {feishuEv.batch_id} · {feishuEv.status}）
+                              {feishuEv.batch_id} · {formatBatchStatus(feishuEv.status)}）
                             </span>
                             <span className="pill-link">查看记录</span>
                           </button>

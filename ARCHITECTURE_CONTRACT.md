@@ -12,12 +12,12 @@
 
 |role|可见与操作|
 |---|---|
-|ops_tang|媛媛，订单/RevLog、规划、申请、验货、核销、D7、脱敏备料结论|
-|doc_gan|甘老师，BIKE 单证、反查、申请、试算|
-|doc_he|贺姐，EBIKE、ACCESSORY（含禧玛诺）、SHIMANO 单证，同上|
-|approver_mini|Mini，唯一 lock/unlock/relock，机密方案、风险决策|
-|factory_yc / factory_df|悦驰 / 丹凤，仅本厂批次、返表回填、节点和相关事件。禁看预测、单证、全局风险、客户原表、资金|
-|exec_boss|薛总/总裁，只读全局、机密摘要，可记录风险选择，不能修改生产明细|
+|ops_tang|业务运营，订单/RevLog、规划、申请、验货、核销、D7、脱敏备料结论|
+|doc_gan|自行车单证，BIKE 单证、反查、申请、试算|
+|doc_he|锂电与禧玛诺单证，EBIKE、ACCESSORY（含禧玛诺）、SHIMANO 单证，同上|
+|approver_mini|锁单审批人，唯一 lock/unlock/relock，机密方案、风险决策|
+|factory_yc / factory_df|悦驰工厂 / 丹凤工厂，仅本厂批次、返表回填、节点和相关事件。禁看预测、单证、全局风险、客户原表、资金|
+|exec_boss|管理层，只读全局、机密摘要，可记录风险选择，不能修改生产明细|
 
 PO、SKU、单号均为字符串，保留前导零。日期 YYYY-MM-DD，数量整数，体积 CBM，fill_rate 为 0–1，带 pct 的字段已经是百分数。port_fee 为人民币元，capital_wan 为万元，capital_wan_days 为万元·天。无权字段省略，缺失值 null。HTTP 异常结构 {detail:string 或 object}，403 无权、404 不可见、409 状态/版本冲突、422 入参、423 锁版拦截。Agent 捕获 423 后生成“已保留客户事实，生产未变更”的处置卡，禁止重试覆盖。工厂和单证的摘要、附件、历史、导出和工具轨迹同样要隔离。
 
@@ -90,7 +90,7 @@ rbac.require(role,*allowed) 不符合抛 HTTPException；rbac.sanitize_for_llm(p
 
 |HTTP|Python|返回|
 |---|---|---|
-|GET /stats|ingestion.stats(db)，仅 ops/Mini/boss 允许调用|{snapshots:[{id,code,lines,pos,schema,market}],return_pos,containers,demand_lines,orders,certificates,active_skus,batches,health:{opening_closed,missing_cbm,quarantined:string[],score}}|
+|GET /stats|ingestion.stats(db)，仅业务运营/锁单审批人/管理层允许调用|{snapshots:[{id,code,lines,pos,schema,market}],return_pos,containers,demand_lines,orders,certificates,active_skus,batches,health:{opening_closed,missing_cbm,quarantined:string[],score}}|
 |GET /exceptions|ingestion.exceptions(snapshot_id=2)|[{po,sku,rule,severity,message,suggestion}]，默认 12.8，上传后传新 id|
 |GET /reviews|router.reviews(db,actor)|[{id,batch_id,data}] 待审差异|
 |POST /upload|ingestion.ingest(content:bytes,filename:str)，multipart file|Line Level 返回 {kind:"line_level",snapshot_id,lines,pos,diff:[{po,sku,line,field,old,new,confirmed,confidence,blocked,snapshot_id}],counts,locked:number[],exceptions}；423 时同一结构在 detail。修订同下一行|
@@ -107,7 +107,7 @@ rbac.require(role,*allowed) 不符合抛 HTTPException；rbac.sanitize_for_llm(p
 |POST B/inspection|inspection.inspect_batch(batch_id,result,report="")，PASS/FAIL/RECHECK|{inspection_id,production_status,bill_id,billing,feishu_event}|
 |GET /events|inspection.events()|EventItem[]，最新 100 条，本地投影|
 |GET /forecast|forecast_risk.forecast(sku=None,sales26=None)|{days,basis,masked,options:[{label,qty,capital_wan?,unpriced?,items:[{sku,qty,ort_avg26?,weekly_sales?,invoice_price_rmb?}]}]}|
-|POST /forecast/{sku}|同上，body 为 26 个非负实销整数数组，仅 Mini/管理层|同上|
+|POST /forecast/{sku}|同上，body 为 26 个非负实销整数数组，仅锁单审批人/管理层|同上|
 |GET /tower|forecast_risk.tower(batch_id=None)|[批次摘要 + {nodes:[{name,status}],projection:true}]，done/active/pending|
 |GET /risks|forecast_risk.risks()|[{risk_id,batch_id,title,po,demo,options:[{label,delay_days,port_fee?}]}]|
 |POST /risks/{risk_id}/decide?choice=0|forecast_risk.decide(risk_id,choice)，零基索引|{decision,feishu_event}，仅记录拍板，生产锁态不变|
@@ -121,4 +121,4 @@ rbac.require(role,*allowed) 不符合抛 HTTPException；rbac.sanitize_for_llm(p
 - DRAFT → plan → PLANNING → submit → MINI_REVIEW → lock → LOCKED → request → CHANGE_REQUESTED → unlock → UNLOCKED → relock → RELOCKED。再次 request 可重开。申请提供 D7-编号 或 RevLog:编号，演示校验编号格式，原件需人工核对。edit 仅草稿、规划中或已解锁，feedback 仅工厂对已冻结批次回填实装数量。每次修改带最新 version，审批时传同版 plan_id，省略则锁当前数量。上传/核销/验货不会改生产数。跨状态后重算再审批。
 - solve.options 每项含 plan_id、strategy、label、pareto、engine_used、unit_count、total_qty_orig、total_qty_plan、total_cbm、avg_fill_rate、avg_qty_dev_pct、delay_days、delayed_ship_date、port_fee、capital_wan_days?、factory_comparison:[{po,sku,factory_qty,available,deferred,unit_cbm,planned,vs_factory}]、units:[{unit_code,container_type,ports,total_qty,effective_cbm,capacity_cbm,fill_rate,fill_status,items,layout:{inner_cm,empty_pct,blocks:[{item_number,po_nbr,label,qty,cbm,start_pct,width_pct,color,row_est}]}}]。三种策略 balanced、minimal_change、clear_backlog 可同解，pareto 只在候选集按柜数、偏差、满载率、数量比较。≤80 行 CP-SAT 限时求解，无可行解退回启发式，大单直接启发式。2D 是体积示意，待工厂确认。refit 传 inventory:{SKU:可用件数} 或 delay_days，未列 SKU 按原量，有库存参数时仅缺口延期，否则整批顺延。换港差额和延误为情景输入，非实时报价。缺价不计资金。
 - 核销以 PO List 作为本批实物出运，SKU 合计不可超生产数。虚拟历史单仅核数量，按批次优先匹配，再按工厂/市场/SKU 匹配可用要货单。重核整批替代，superseded_by 指向新 run。RCEP 对有效整车实物按船期重放，共享非强绑证池，仅匹配已有证号且进口日期不晚于船期的数量。报关前仍需人工复核。
-- 预测为 75 天毛需求情景，期初未封账，不直接下采购单。ORT Fcst (Item) 的 Next 26 Wks Avg 是未来均值。缺历史 26 周实销时明确使用 WK41 的 13 周代理，允许传入真实 26 周。资金按可用人民币开票价估算，整车低于 100 元视为异常待核，金额仅 Mini 与管理层可见。
+- 预测为 75 天毛需求情景，期初未封账，不直接下采购单。ORT Fcst (Item) 的 Next 26 Wks Avg 是未来均值。缺历史 26 周实销时明确使用 WK41 的 13 周代理，允许传入真实 26 周。资金按可用人民币开票价估算，整车低于 100 元视为异常待核，金额仅锁单审批人与管理层可见。

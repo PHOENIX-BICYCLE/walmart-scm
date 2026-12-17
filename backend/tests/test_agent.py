@@ -458,7 +458,7 @@ def test_packing_submit_lock_423_unlock_relock_loop(client):
     r = act(client, "ops_tang", ops_sid, "submit", submit_btn["payload"])
     assert_reply_shape(r, "ops_tang")
     assert r["cards"][0]["card_type"] == "receipt"
-    assert "MINI_REVIEW" in blob(r["cards"][0]["badges"]) or "Mini" in r["cards"][0]["title"]
+    assert "待锁单审批" in blob(r["cards"][0]["badges"]) or "锁单审批" in r["cards"][0]["title"]
     assert core_batch(client, 260)["status"] == "MINI_REVIEW"
     lock_btn = find_action(r, "lock")
     assert lock_btn is not None and lock_btn["requires_role"] == "approver_mini"

@@ -127,7 +127,7 @@ def extract_batches(text: str, all_ids: set[int]) -> tuple[list[int], list[int]]
         r"#\s*(\d{1,4})(?!\d)",
         r"(?<![\dA-Za-z.])(\d{1,4})\s*号?\s*(?:批次|批(?!发|量|次))",
         r"(?:锁单|锁定|解锁|批准|登记|回填|核销|算一下|算下|帮我算|算柜|排柜|重算|导出|生成|查看|看看|提交|验货|控制塔|节点|柜子|核销单|补录|虚拟|要货单)\s*(?:一下)?\s*(?:批次)?\s*[#:]?\s*(\d{1,4})(?![\d.])",
-        r"(?:审批|送审|审核)\s*(?:mini)?\s*[#:]?\s*(\d{1,4})(?![\d.])",
+        r"(?:审批|送审|审核)\s*(?:mini|锁单)?\s*[#:]?\s*(\d{1,4})(?![\d.])",
         r"(?:把|将|给)\s*[#]?\s*(\d{1,4})(?![\d.])",
     ]
     for p in explicit_patterns:
@@ -352,10 +352,10 @@ def classify_intent(text: str, ent: dict) -> str:
         return "request"
     if has("批准解锁", "授权解锁", "同意解锁", "批准开锁", "解锁", "unlock"):
         return "unlock"
+    if has("提交") and has("审批", "审核", "mini", "复审", "送审", "锁单"):
+        return "submit"
     if has("锁单", "锁定", "审批并锁", "审批通过", "批准锁单", "lock"):
         return "lock"
-    if has("提交") and has("审批", "审核", "mini", "复审", "送审"):
-        return "submit"
     if ent.get("_batch_explicit") and has("审批", "批一下") and not has("提交", "拍板", "审阅"):
         return "lock"
     if has("纳入规划", "转入规划", "开始规划", "进入规划", "送去规划", "转为规划", "进入排柜"):

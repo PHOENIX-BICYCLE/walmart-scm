@@ -337,7 +337,7 @@ def scan_exceptions(
                     "qty": ln.qty_original or 0,
                     "allow_container_analysis": True,  # Per Flowchart 2: block ordering, ALLOW FCL analysis!
                     "message": f"原产地 Item 错配：仍使用旧 CN 号 {ln.item_number}，应切换为印尼(ID)新号 {mp.replaced_by_item_number}",
-                    "suggestion": f"阻断下发要货单，但允许纳入算柜分析；一键生成邮件请 Mini 取消重下 {mp.replaced_by_item_number}",
+                    "suggestion": f"阻断下发要货单，但允许纳入算柜分析；一键生成邮件请审批人取消重下 {mp.replaced_by_item_number}",
                     "meta_json": {
                         "old_cn_item": ln.item_number,
                         "new_id_item": mp.replaced_by_item_number,
@@ -647,7 +647,7 @@ def build_origin_mismatch_email(exc: dict[str, Any]) -> dict[str, str]:
     dest = exc.get("destination_port", "")
     subject = f"Action Required: Incorrect COO CN Item# {old_item} on PO {po_nbr} - Please Reissue with ID Item# {new_item}"
     body = (
-        f"Dear Mini / Sandy,\n\n"
+        f"Dear Walmart US D07 Approval Team,\n\n"
         f"During our daily CPV Line Level verification, we identified that the following PO was issued "
         f"under the legacy China-origin Item Number instead of the active Indonesia-origin (COO ID) Item Number:\n\n"
         f"  • PO Number:       {po_nbr}\n"
@@ -665,4 +665,4 @@ def build_origin_mismatch_email(exc: dict[str, Any]) -> dict[str, str]:
         f"Shanghai Phoenix Imp. & Exp. Co., Ltd.\n"
         f"North America Supply Chain Operations"
     )
-    return {"to": "Mini / Sandy (Walmart US D07)", "subject": subject, "body": body}
+    return {"to": "Walmart US D07 审批团队", "subject": subject, "body": body}

@@ -27,7 +27,7 @@ import type {
   Role,
   TowerRow,
 } from '../types';
-import { ROLE_MAP } from '../types';
+import { formatBatchStatus, ROLE_MAP } from '../types';
 
 export type DrawerStore = {
   detail?: {
@@ -73,7 +73,7 @@ const DEFAULT_BLOCK_COLORS = [
 function formatEventAction(action: string): string {
   const map: Record<string, string> = {
     plan: '发起排柜规划',
-    submit: '提交 Mini 锁单审批',
+    submit: '提交锁单审批',
     lock: '审批锁单（LOCKED）',
     request: '发起改单申请',
     unlock: '审批解锁（UNLOCKED）',
@@ -916,7 +916,7 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
                                 row.status || 'draft'
                               ).toLowerCase()}`}
                             >
-                              {row.status || 'DRAFT'}
+                              {formatBatchStatus(row.status)}
                             </span>
                           </div>
                           <div className="tower-batch-meta">
@@ -1049,7 +1049,9 @@ export const DrawerPanel: React.FC<DrawerPanelProps> = ({
                         <span>
                           操作人：{actorMeta ? actorMeta.shortLabel : ev.role}
                         </span>
-                        <span className="feishu-status-pill">{ev.status}</span>
+                        <span className="feishu-status-pill">
+                          {formatBatchStatus(ev.status)}
+                        </span>
                       </div>
                       {extraEntries.length > 0 && (
                         <div className="feishu-extras">

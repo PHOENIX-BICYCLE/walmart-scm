@@ -16,13 +16,13 @@ ALL = (OPS, *DOC, MINI, *FACT, BOSS)
 ROLES = ALL
 
 ROLE_LABEL = {
-    OPS: "媛媛 · 订单运营",
-    DOC_GAN: "甘老师 · BIKE 单证",
-    DOC_HE: "贺姐 · EBIKE/配件单证",
-    MINI: "Mini · 审批",
+    OPS: "业务运营",
+    DOC_GAN: "自行车单证",
+    DOC_HE: "锂电与禧玛诺单证",
+    MINI: "锁单审批人",
     FACT_YC: "悦驰工厂",
     FACT_DF: "丹凤工厂",
-    BOSS: "薛总 · 管理层",
+    BOSS: "管理层",
 }
 
 FACTORY_CN = {"YC": "悦驰", "DF": "丹凤"}
@@ -31,7 +31,7 @@ CATEGORY_CN = {"BIKE": "自行车", "EBIKE": "锂电", "ACCESSORY": "配件", "S
 STATUS_CN = {
     "DRAFT": "草稿",
     "PLANNING": "规划中",
-    "MINI_REVIEW": "待 Mini 审批",
+    "MINI_REVIEW": "待锁单审批",
     "LOCKED": "已锁单",
     "CHANGE_REQUESTED": "变更申请中",
     "UNLOCKED": "已解锁",
@@ -41,7 +41,7 @@ INSPECTION_CN = {"PASS": "通过", "FAIL": "不通过", "RECHECK": "复检", "PE
 RESULT_CN = {"PASS": "验货通过", "FAIL": "验货不通过", "RECHECK": "验货复检"}
 EVENT_ACTION_CN = {
     "plan": "纳入规划",
-    "submit": "提交 Mini 审批",
+    "submit": "提交锁单审批",
     "lock": "审批并锁单",
     "request": "申请变更解锁",
     "unlock": "授权解锁",

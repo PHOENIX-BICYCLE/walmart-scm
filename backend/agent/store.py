@@ -225,7 +225,7 @@ def get_internal_config() -> dict:
 
 def save_llm_config(role: str, data: dict) -> dict:
     if role != "approver_mini":
-        raise HTTPException(403, "仅 Mini（approver_mini）可修改 LLM 配置")
+        raise HTTPException(403, "仅锁单审批人可修改 LLM 配置")
     mode = data.get("mode")
     if mode not in ("local", "external"):
         raise HTTPException(422, "mode 只能为 local 或 external")

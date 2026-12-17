@@ -899,7 +899,7 @@ def solve_strategy(
                     "po_nbr": po_nbr,
                     "container_count": len(ucodes),
                     "units": sorted(ucodes),
-                    "advice": f"大单拆 {len(ucodes)} 柜：建议按整柜提报 Mini 拆分新 PO 号（或分批出运）",
+                    "advice": f"大单拆 {len(ucodes)} 柜：建议按整柜提报锁单审批人拆分新 PO 号（或分批出运）",
                 }
             )
 

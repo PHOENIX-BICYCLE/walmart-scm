@@ -311,7 +311,7 @@ PORT_PAIR_RULE_SEED = [
         "allowed": True,
         "need_mini_approval": True,
         "is_conflict_point": True,
-        "note": "规则冲突点 2：仅锂电可拼，强制需 Mini 书面 Approval",
+        "note": "规则冲突点 2：仅锂电可拼，强制需锁单审批人书面 Approval",
     },
     {
         "port_a": "MIDWEST-FLOW",

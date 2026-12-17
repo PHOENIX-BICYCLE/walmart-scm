@@ -230,6 +230,7 @@ export type RiskItem = {
 export type RoleMeta = {
   role: Role;
   name: string;
+  avatar: string;
   title: string;
   tag: string;
   description: string;
@@ -240,68 +241,90 @@ export type RoleMeta = {
 export const ROLES: RoleMeta[] = [
   {
     role: 'ops_tang',
-    name: '媛媛',
-    title: '业务运营',
+    name: '业务运营',
+    avatar: '运',
+    title: '',
     tag: '订单 / 核销 / D7',
     description: '全流程排柜试算、差异比对、验货核销、D7 草稿与脱敏备料结论',
     accent: '#2468F2',
-    shortLabel: '媛媛 · 业务运营',
+    shortLabel: '业务运营',
   },
   {
     role: 'doc_gan',
-    name: '甘老师',
-    title: '自行车单证',
+    name: '自行车单证',
+    avatar: '自',
+    title: '',
     tag: 'BIKE 单证',
     description: 'BIKE 整车批次反查、RCEP 核销、改单申请与装柜试算',
     accent: '#0D9488',
-    shortLabel: '甘老师 · 自行车单证',
+    shortLabel: '自行车单证',
   },
   {
     role: 'doc_he',
-    name: '贺姐',
-    title: '锂电/禧玛诺单证',
+    name: '锂电与禧玛诺单证',
+    avatar: '锂',
+    title: '',
     tag: 'EBIKE / 配件',
     description: 'EBIKE、配件及禧玛诺单证反查、核销与装柜试算',
     accent: '#0891B2',
-    shortLabel: '贺姐 · 锂电/禧玛诺单证',
+    shortLabel: '锂电与禧玛诺单证',
   },
   {
     role: 'approver_mini',
-    name: 'Mini',
-    title: '锁单审批人',
+    name: '锁单审批人',
+    avatar: '审',
+    title: '',
     tag: '唯一锁单 / 配置',
     description: '唯一锁单/解锁/重锁审批权限，可见机密资金方案与模型配置',
     accent: '#7C3AED',
-    shortLabel: 'Mini · 锁单审批人',
+    shortLabel: '锁单审批人',
   },
   {
     role: 'factory_yc',
     name: '悦驰工厂',
-    title: '价格已脱敏',
-    tag: '本厂批次',
+    avatar: '悦',
+    title: '',
+    tag: '本厂批次 · 价格已脱敏',
     description: '仅见悦驰工厂批次与实装回填，客户原表与金额已自动隔离',
     accent: '#D97706',
-    shortLabel: '悦驰工厂 · 价格已脱敏',
+    shortLabel: '悦驰工厂',
   },
   {
     role: 'factory_df',
     name: '丹凤工厂',
-    title: '价格已脱敏',
-    tag: '本厂批次',
+    avatar: '丹',
+    title: '',
+    tag: '本厂批次 · 价格已脱敏',
     description: '仅见丹凤工厂批次与实装回填，客户原表与金额已自动隔离',
     accent: '#EA580C',
-    shortLabel: '丹凤工厂 · 价格已脱敏',
+    shortLabel: '丹凤工厂',
   },
   {
     role: 'exec_boss',
     name: '管理层',
-    title: '全局经营视图',
-    tag: '只读 / 决策',
+    avatar: '管',
+    title: '',
+    tag: '全局经营 · 只读 / 决策',
     description: '全局控制塔与机密预测资金摘要，可记录风险拍板，不改生产明细',
     accent: '#1E3A8A',
-    shortLabel: '管理层 · 全局经营视图',
+    shortLabel: '管理层',
   },
 ];
+
+export const BATCH_STATUS_LABEL: Record<string, string> = {
+  DRAFT: '草稿',
+  PLANNING: '规划中',
+  MINI_REVIEW: '待锁单审批',
+  LOCKED: '已锁单',
+  CHANGE_REQUESTED: '变更申请中',
+  UNLOCKED: '已解锁',
+  RELOCKED: '已重新锁定',
+};
+
+export function formatBatchStatus(status?: string): string {
+  if (!status) return '草稿';
+  return BATCH_STATUS_LABEL[status] || status;
+}
 
 export const ROLE_MAP: Record<Role, RoleMeta> = ROLES.reduce(
   (acc, item) => {

@@ -40,7 +40,7 @@ STRATEGY_ID = {"conservative": 0, "neutral": 1, "aggressive": 2}
 
 ACTION_LABELS = {
     "plan": "纳入规划",
-    "submit": "提交 Mini 审批",
+    "submit": "提交锁单审批",
     "lock": "审批并锁单",
     "request": "申请解锁变更",
     "unlock": "授权解锁",
@@ -57,11 +57,11 @@ ACTION_LABELS = {
 }
 
 STATE_GUIDE = {
-    "DRAFT": "草稿批次尚未纳入规划，请先点击「纳入规划」进入 PLANNING，再提交 Mini 审批。",
-    "PLANNING": "批次处于规划中，可先算柜，再点击「提交 Mini 审批」进入 MINI_REVIEW。",
-    "MINI_REVIEW": "批次已在待 Mini 审批阶段，由 Mini 点击「审批并锁单」；如需调整方案请重新算柜。",
-    "LOCKED": "批次已锁单（生产锁版）：任何数量修改都会被拦截并登记差异。如需变更，请由业务/单证发起解锁变更单（需 RevLog 或 D7 编号），再由 Mini 授权解锁。",
-    "CHANGE_REQUESTED": "变更申请已登记，等待 Mini 授权解锁（unlock）后才能修改数量。",
+    "DRAFT": "草稿批次尚未纳入规划，请先点击「纳入规划」进入规划中，再提交锁单审批。",
+    "PLANNING": "批次处于规划中，可先算柜，再点击「提交锁单审批」进入待锁单审批。",
+    "MINI_REVIEW": "批次已在待锁单审批阶段，由锁单审批人点击「审批并锁单」；如需调整方案请重新算柜。",
+    "LOCKED": "批次已锁单（生产锁版）：任何数量修改都会被拦截并登记差异。如需变更，请由业务运营/单证发起解锁变更单（需 RevLog 或 D7 编号），再由锁单审批人授权解锁。",
+    "CHANGE_REQUESTED": "变更申请已登记，等待锁单审批人授权解锁（unlock）后才能修改数量。",
     "UNLOCKED": "批次已解锁，可调整数量（edit）后点击「重新锁定」（relock）。",
     "RELOCKED": "批次已重新锁定；如需再次变更请重新发起解锁变更单。",
 }
@@ -399,7 +399,7 @@ def next_actions(turn: Turn, b: dict | None) -> list[dict]:
     if st == "DRAFT":
         acts.append(A(f"plan-{bid}", "纳入规划", "primary", "plan", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
     elif st == "PLANNING":
-        acts.append(A(f"submit-{bid}", "提交 Mini 审批", "primary", "submit", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
+        acts.append(A(f"submit-{bid}", "提交锁单审批", "primary", "submit", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
     elif st == "MINI_REVIEW":
         acts.append(A(f"lock-{bid}", "审批并锁单", "primary", "lock", {"batch_id": bid, "version": ver}, requires_role=MINI))
     elif st in ("LOCKED", "RELOCKED"):
@@ -420,7 +420,7 @@ def _next_prompts(role: str, batch_id: int | None, stage: str = "") -> list[str]
     if role == MINI:
         return [f"审批并锁单 {b}", "就按第二个方案锁单", f"导出 {b} 返表", f"查看 {b} 控制塔"]
     if role in C.ALLOW_SOLVE:
-        return [f"把 {b} 提交 Mini 审批", "新品延期 5 天拆柜重算", f"导出 {b} 返表", f"查看 {b} 控制塔"]
+        return [f"把 {b} 提交锁单审批", "新品延期 5 天拆柜重算", f"导出 {b} 返表", f"查看 {b} 控制塔"]
     if role in FACT:
         return [f"查看 {b} 批次明细", f"回填 {b} 实装数量", f"导出 {b} 返表", "看看飞书协同动态"]
     return [f"查看 {b} 控制塔", f"导出 {b} 返表", "看看飞书最近推送记录"]
@@ -475,19 +475,19 @@ def _no_batch_guidance(turn: Turn, what: str) -> None:
 # ---------------------------------------------------------------------------
 def _permission_hint(action: str | None, intent: str | None) -> str:
     if action in ("lock", "unlock", "relock") or intent in ("lock", "unlock", "relock"):
-        return "锁单、授权解锁与重新锁定仅 Mini（approver_mini）可执行。"
+        return "锁单、授权解锁与重新锁定仅锁单审批人可执行。"
     if action == "inspect" or intent == "inspect":
-        return "验货登记与一录联三表仅媛媛（ops_tang）可执行。"
+        return "验货登记与一录联三表仅业务运营可执行。"
     if intent == "forecast":
-        return "Agent 1 机密预测仅对媛媛（脱敏数量结论）、Mini 与管理层开放；工厂端与单证端无权查看预测、资金与单价。"
+        return "Agent 1 机密预测仅对业务运营（脱敏数量结论）、锁单审批人与管理层开放；工厂端与单证端无权查看预测、资金与单价。"
     if intent == "exceptions":
-        return "订单异常扫描仅媛媛、Mini 与管理层可查看。"
+        return "订单异常扫描仅业务运营、锁单审批人与管理层可查看。"
     if intent == "revisions_mail" or action == "mail":
-        return "Revision Log 邮箱抓取与导入仅媛媛与 Mini 可执行。"
+        return "Revision Log 邮箱抓取与导入仅业务运营与锁单审批人可执行。"
     if action in ("allocate", "export", "virtual") or intent in ("reverse", "allocate", "rcep", "export"):
-        return "单证、核销、报关反查与导出对工厂端不可见；单证角色也只能查看所属品类（甘老师 BIKE／贺姐 EBIKE·配件）。"
+        return "单证、核销、报关反查与导出对工厂端不可见；单证角色也只能查看所属品类（自行车单证 BIKE／锂电与禧玛诺单证 EBIKE·配件）。"
     if intent == "solve":
-        return "算柜仅媛媛、单证与 Mini 可执行；工厂端请使用返表回填与节点查看。"
+        return "算柜仅业务运营、单证与锁单审批人可执行；工厂端请使用返表回填与节点查看。"
     return "当前角色只能查看和操作自己权限范围内的批次与事件。"
 
 
@@ -615,7 +615,7 @@ def _locked_disposal(turn: Turn, batch_id: int | None, msg: str = "生产锁版�
     card = C.error_card(
         "锁版保护：已保留客户事实，生产锁版未变更",
         f"{msg}。批次 {bid} 当前为「{st}」，受生产锁版保护：本次修改未生效，生产数量保持锁定值，差异已登记到待审队列（Review），系统不会重试覆盖。"
-        "如需按新事实变更，请由业务/单证发起解锁变更单（附 RevLog 或 D7 编号），由 Mini 授权解锁后再修改并重新锁单。",
+        "如需按新事实变更，请由业务运营/单证发起解锁变更单（附 RevLog 或 D7 编号），由锁单审批人授权解锁后再修改并重新锁单。",
         badges=["423 锁版拦截", "已保留客户事实", "生产未变更"],
         metrics=[
             M("批次", bid),
@@ -730,7 +730,7 @@ def run_briefing(turn: Turn) -> None:
     metrics.extend(
         [
             M("待拍板事项", len(risks), "件", "warning" if risks else "success"),
-            M("待 Mini 审批", len(review), "个"),
+            M("待锁单审批", len(review), "个"),
             M("锁版中批次", len(frozen), "个"),
             M("可见批次", len(batches), "个"),
         ]
@@ -744,7 +744,7 @@ def run_briefing(turn: Turn) -> None:
         )
     elif role in DOC:
         summary = (
-            f"{C.ROLE_LABEL[role]}今日可见 {len(batches)} 个所属品类批次，其中 {len(frozen)} 个锁版中、{len(review)} 个待 Mini 审批；"
+            f"{C.ROLE_LABEL[role]}今日可见 {len(batches)} 个所属品类批次，其中 {len(frozen)} 个锁版中、{len(review)} 个待锁单审批；"
             f"待拍板风险 {len(risks)} 件" + (f"：{risk_summary}" if risk_summary else "") + "。"
             "可优先处理算柜、要货单核销、报关反查与产地证缺口。"
         )
@@ -755,12 +755,12 @@ def run_briefing(turn: Turn) -> None:
             else ""
         )
         summary = (
-            f"{health_txt}待拍板事项 {len(risks)} 件" + (f"：{risk_summary}" if risk_summary else "") + f"；待 Mini 审批批次 {len(review)} 个，锁版中 {len(frozen)} 个。"
+            f"{health_txt}待拍板事项 {len(risks)} 件" + (f"：{risk_summary}" if risk_summary else "") + f"；待锁单审批批次 {len(review)} 个，锁版中 {len(frozen)} 个。"
         )
         if role == OPS:
-            summary += "建议先做 Revision Log 双源比对与订单异常扫描，再为待审批批次算柜并提交 Mini。"
+            summary += "建议先做 Revision Log 双源比对与订单异常扫描，再为待审批批次算柜并提交锁单审批。"
         elif role == MINI:
-            summary += "请优先拍板下方风险，并对 MINI_REVIEW 批次审批并锁单。"
+            summary += "请优先拍板下方风险，并对待锁单审批批次执行审批并锁单。"
         else:
             summary += "管理层只读全局与机密摘要，可记录风险拍板，不直接修改生产明细。"
 
@@ -845,7 +845,7 @@ def _h_risk(turn: Turn, ent: dict, text: str) -> None:
     names = "；".join(f"{r['title']}（批次 {r['batch_id']}）" for r in matched)
     first = matched[0]
     turn.assistant = (
-        f"找到 {len(matched)} 件待拍板风险：{names}。请在卡片中选择方案后由 Mini/管理层点击「拍板所选方案」"
+        f"找到 {len(matched)} 件待拍板风险：{names}。请在卡片中选择方案后由锁单审批人/管理层点击「拍板所选方案」"
         f"（也可以直接说「就按{first['options'][-1]['label']}拍板」）。拍板仅记录选择，不改变生产锁态；"
         "也可点击「按所选方案试算柜」立即做拆柜重算。"
     )
@@ -883,7 +883,7 @@ def _decide_reply(turn: Turn, r: dict, res: dict, choice: int) -> None:
     fee_txt = f"、额外费用 ¥{decision['port_fee']:,}" if has_fee and decision.get("port_fee") else ""
     summary = (
         f"已记录风险「{r['title']}」的拍板选择：{decision['label']}（延迟 {delay} 天{fee_txt}）。"
-        "本次仅记录拍板，生产锁态与生产数量不变，也未自动改动订单；后续可按该情景拆柜重算并由 Mini 审批锁单。"
+        "本次仅记录拍板，生产锁态与生产数量不变，也未自动改动订单；后续可按该情景拆柜重算并由锁单审批人审批锁单。"
     )
     rows = []
     for j, o in enumerate(r["options"]):
@@ -1139,7 +1139,7 @@ def _ingest_423_reply(turn: Turn, detail: dict, att: dict | None = None) -> None
         f"新 Line Level 快照 #{detail.get('snapshot_id')}（{detail.get('lines')} 行 / {detail.get('pos')} 个 PO）已入库为客户事实，"
         f"但与已锁版批次 {', '.join(str(x) for x in locked)} 的生产承诺存在 {len(blocked)} 条冲突差异，已被 423 锁版保护拦截："
         "生产数量保持锁定值不变，差异已登记到待审队列（Review），系统不会重试覆盖。"
-        "如需按客户新事实变更，请先发起解锁变更单（附 RevLog 或 D7 编号），由 Mini 授权解锁后再修改并重新锁单。"
+        "如需按客户新事实变更，请先发起解锁变更单（附 RevLog 或 D7 编号），由锁单审批人授权解锁后再修改并重新锁单。"
     )
     actions = []
     if locked_primary is not None:
@@ -1199,7 +1199,7 @@ def _ingest_423_reply(turn: Turn, detail: dict, att: dict | None = None) -> None
             C.card(
                 "table",
                 "客户新事实 vs 工厂承诺（生产锁版未变更）",
-                f"以下 {len(blocked)} 条差异中，客户新事实已记录到新快照，但工厂承诺/生产锁版数量保持不变，待 Mini 授权解锁后再人工确认变更。",
+                f"以下 {len(blocked)} 条差异中，客户新事实已记录到新快照，但工厂承诺/生产锁版数量保持不变，待锁单审批人授权解锁后再人工确认变更。",
                 badges=["对照表", "客户事实已保留", "生产数未变更"],
                 table_data=C.table(
                     [("po", "PO"), ("sku", "SKU"), ("field", "字段"), ("customer_new", "客户新值"), ("locked_qty", "锁版生产数"), ("before", "原客户值"), ("locked_batch", "锁版批次")],
@@ -1512,13 +1512,13 @@ def _packing_reply(turn: Turn, res: dict, params: dict) -> None:
     actions: list[dict] = []
     rec_strategy = rec["strategy"]
     if st == "DRAFT":
-        actions.append(A(f"submit-{bid}", "提交 Mini 审批", "primary", "submit", {"batch_id": bid, "version": ver, "plan_id": rec["plan_id"], "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
+        actions.append(A(f"submit-{bid}", "提交锁单审批", "primary", "submit", {"batch_id": bid, "version": ver, "plan_id": rec["plan_id"], "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
         actions.append(A(f"plan-{bid}", "纳入规划", "secondary", "plan", {"batch_id": bid, "version": ver, "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
     elif st == "PLANNING":
-        actions.append(A(f"submit-{bid}", "提交 Mini 审批", "primary", "submit", {"batch_id": bid, "version": ver, "plan_id": rec["plan_id"], "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
+        actions.append(A(f"submit-{bid}", "提交锁单审批", "primary", "submit", {"batch_id": bid, "version": ver, "plan_id": rec["plan_id"], "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
     elif st == "MINI_REVIEW":
         actions.append(A(f"lock-{bid}", "审批并锁单", "primary", "lock", lock_payload(rec_strategy), requires_role=MINI))
-        actions.append(A(f"submit-{bid}", "提交 Mini 审批", "secondary", "submit", {"batch_id": bid, "version": ver, "plan_id": rec["plan_id"], "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
+        actions.append(A(f"submit-{bid}", "提交锁单审批", "secondary", "submit", {"batch_id": bid, "version": ver, "plan_id": rec["plan_id"], "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
     elif st in ("LOCKED", "RELOCKED"):
         actions.append(A(f"request-{bid}", "申请解锁变更", "primary", "request", {"batch_id": bid, "evidence": ""}, allowed=C.ALLOW_REQUEST, role=role, canonical=OPS))
     elif st == "CHANGE_REQUESTED":
@@ -1572,7 +1572,7 @@ def _packing_reply(turn: Turn, res: dict, params: dict) -> None:
     if role == MINI:
         turn.suggested = [f"审批并锁单 {bid}", "就按第一个方案锁单", f"导出 {bid} 返表", f"查看 {bid} 控制塔"]
     elif role in C.ALLOW_SOLVE:
-        turn.suggested = [f"把 {bid} 提交 Mini 审批", "新品延期 5 天拆柜重算", f"导出 {bid} 返表", f"查看 {bid} 控制塔"]
+        turn.suggested = [f"把 {bid} 提交锁单审批", "新品延期 5 天拆柜重算", f"导出 {bid} 返表", f"查看 {bid} 控制塔"]
     else:
         turn.suggested = [f"查看 {bid} 控制塔", f"导出 {bid} 返表"]
 
@@ -1708,24 +1708,24 @@ def _do_submit(turn: Turn, payload: dict) -> None:
         return
     if cur["status"] == "DRAFT":
         turn.tool("batch_lock.transition", "纳入规划", lambda db: batch_lock.transition(db, role, batch_id, "plan", version=version))
-        res = turn.tool("batch_lock.transition", "提交 Mini 审批", lambda db: batch_lock.transition(db, role, batch_id, "submit"))
+        res = turn.tool("batch_lock.transition", "提交锁单审批", lambda db: batch_lock.transition(db, role, batch_id, "submit"))
         _transition_receipt(turn, res, "submit")
         return
-    res = turn.tool("batch_lock.transition", "提交 Mini 审批", lambda db: batch_lock.transition(db, role, batch_id, "submit", version=version))
+    res = turn.tool("batch_lock.transition", "提交锁单审批", lambda db: batch_lock.transition(db, role, batch_id, "submit", version=version))
     _transition_receipt(turn, res, "submit")
 
 
 def _submit_noop_receipt(turn: Turn, cur: dict) -> None:
     bid = cur["batch_id"]
     summary = (
-        f"批次 {bid} 已处于 Mini 审批阶段（MINI_REVIEW，v{cur['version']}，共 {cur['qty']} 件），无需重复提交。"
-        "Mini 可直接点击「审批并锁单」；如需改方案请先重新算柜，再按新方案锁单。"
+        f"批次 {bid} 已处于待锁单审批阶段（v{cur['version']}，共 {cur['qty']} 件），无需重复提交。"
+        "锁单审批人可直接点击「审批并锁单」；如需改方案请先重新算柜，再按新方案锁单。"
     )
     card = C.card(
         "receipt",
-        f"批次 {bid} 已在 Mini 审批阶段",
+        f"批次 {bid} 已在待锁单审批阶段",
         summary,
-        badges=["MINI_REVIEW", "无需重复提交", f"v{cur['version']}"],
+        badges=["待锁单审批", "无需重复提交", f"v{cur['version']}"],
         metrics=[M("批次", bid), M("状态", C.status_cn(cur["status"]), tone="warning"), M("版本", f"v{cur['version']}"), M("总件数", cur["qty"], "件")],
         table_data=_lines_table(cur),
         actions=next_actions(turn, cur),
@@ -1757,12 +1757,12 @@ def _do_transition(turn: Turn, payload: dict, action: str) -> None:
 
 
 _TRANSITION_TEXT = {
-    "plan": ("纳入规划", "已将批次 {bid} 纳入规划（PLANNING，v{ver}，{qty} 件）。下一步可算柜并提交 Mini 审批。", "PLANNING"),
-    "submit": ("提交 Mini 审批", "批次 {bid} 已提交 Mini 审批（MINI_REVIEW，v{ver}，{qty} 件）。等待 Mini 审批并锁单。", "MINI_REVIEW"),
-    "lock": ("审批并锁单", "批次 {bid} 已由 Mini 审批并锁单（LOCKED，v{ver}，{qty} 件）。生产数量已锁定：后续客户变更只登记差异，不会覆盖生产数。", "LOCKED"),
+    "plan": ("纳入规划", "已将批次 {bid} 纳入规划（PLANNING，v{ver}，{qty} 件）。下一步可算柜并提交锁单审批。", "PLANNING"),
+    "submit": ("提交锁单审批", "批次 {bid} 已提交锁单审批（v{ver}，{qty} 件）。等待锁单审批人审批并锁单。", "MINI_REVIEW"),
+    "lock": ("审批并锁单", "批次 {bid} 已由锁单审批人审批并锁单（LOCKED，v{ver}，{qty} 件）。生产数量已锁定：后续客户变更只登记差异，不会覆盖生产数。", "LOCKED"),
     "relock": ("重新锁定", "批次 {bid} 已重新锁定（RELOCKED，v{ver}，{qty} 件）。生产数量以本次锁定为准。", "RELOCKED"),
-    "request": ("变更申请", "批次 {bid} 已登记变更解锁申请（CHANGE_REQUESTED，v{ver}，依据 {evidence}）。等待 Mini 授权解锁；申请期间生产数量仍保持锁定。", "CHANGE_REQUESTED"),
-    "unlock": ("授权解锁", "批次 {bid} 已由 Mini 授权解锁（UNLOCKED，v{ver}）。现在可调整数量（edit），改完请重新锁单（relock）。", "UNLOCKED"),
+    "request": ("变更申请", "批次 {bid} 已登记变更解锁申请（CHANGE_REQUESTED，v{ver}，依据 {evidence}）。等待锁单审批人授权解锁；申请期间生产数量仍保持锁定。", "CHANGE_REQUESTED"),
+    "unlock": ("授权解锁", "批次 {bid} 已由锁单审批人授权解锁（UNLOCKED，v{ver}）。现在可调整数量（edit），改完请重新锁单（relock）。", "UNLOCKED"),
     "edit": ("数量调整", "批次 {bid} 生产数量已调整（{qty} 件，v{ver}），已写入变更留痕。", ""),
     "feedback": ("工厂实装回填", "工厂实装数量已回填登记（v{ver}）。回填仅用于实装对照，不改变生产锁版数量。", ""),
 }
@@ -1812,7 +1812,7 @@ def _transition_receipt(turn: Turn, res: dict, action: str, *, evidence: str = "
 def _request_needs_evidence(turn: Turn, batch_id: int) -> None:
     summary = (
         f"申请解锁变更需要提供依据编号（D7 编号或 RevLog 编号），例如：「把 {batch_id} 申请解锁，依据 RevLog:20261211-01」。"
-        "依据会写入变更单留痕，由 Mini 授权解锁后再生效。"
+        "依据会写入变更单留痕，由锁单审批人授权解锁后再生效。"
     )
     card = C.error_card(
         "申请解锁需要变更依据",
@@ -2406,14 +2406,14 @@ def _run_forecast(turn: Turn, sku: str | None = None) -> None:
     if masked:
         summary = (
             f"75 天毛备料情景（{res['basis']}）。三档合计：{qty_txt}。"
-            "当前角色仅可见脱敏后的数量结论；单价、资金占用与明细特征仅 Mini / 管理层可见。期初未封账，不直接下采购单。"
+            "当前角色仅可见脱敏后的数量结论；单价、资金占用与明细特征仅锁单审批人 / 管理层可见。期初未封账，不直接下采购单。"
         )
-        badges = ["75 天备料", "期初未封账", "三档方案", "脱敏结论（媛媛）"]
+        badges = ["75 天备料", "期初未封账", "三档方案", "脱敏结论（业务运营）"]
     else:
         cap_txt = " / ".join(f"{o['label']} ¥{o.get('capital_wan', 0):,.2f} 万" for o in options)
         summary = (
             f"75 天毛备料情景（{res['basis']}）。三档合计：{qty_txt}；资金占用估算：{cap_txt}（按可用人民币开票价，整车低于 100 元视为异常待核，"
-            f"中性档未定价 {neutral.get('unpriced', 0)} 个 SKU）。期初未封账，不直接下采购单；请选择档位并签批，超额度需薛总批。"
+            f"中性档未定价 {neutral.get('unpriced', 0)} 个 SKU）。期初未封账，不直接下采购单；请选择档位并签批，超额度需管理层审批。"
         )
         badges = ["75 天备料", "期初未封账", "三档方案", "机密域 · Agent 1", "中性推荐"]
     metrics = [
@@ -2528,7 +2528,7 @@ def _run_tower(turn: Turn, ids: list[int] | None = None) -> None:
         review = sum(1 for r in rows if r["status"] == "MINI_REVIEW")
         frozen = sum(1 for r in rows if r["status"] in FROZEN)
         summary = (
-            f"共 {len(rows)} 个可见批次（按船期排序）：待 Mini 审批 {review} 个、锁版中（LOCKED/变更/重锁）{frozen} 个"
+            f"共 {len(rows)} 个可见批次（按船期排序）：待锁单审批 {review} 个、锁版中（LOCKED/变更/重锁）{frozen} 个"
             + (f"、待拍板风险 {len(risks)} 件" if role not in FACT else "")
             + "。节点为演示预置的投影时间线（projection=true），非实时物流。"
         )
@@ -2536,7 +2536,7 @@ def _run_tower(turn: Turn, ids: list[int] | None = None) -> None:
         badges = ["控制塔", "9 节点投影", f"{len(rows)} 个批次", "演示投影"]
         metrics = [
             M("批次数", len(rows), "个"),
-            M("待 Mini 审批", review, "个"),
+            M("待锁单审批", review, "个"),
             M("锁版中批次", frozen, "个"),
             M("待拍板风险", len(risks), "件"),
         ]
@@ -2572,7 +2572,7 @@ def _h_events(turn: Turn, ent: dict) -> None:
                 "action": C.EVENT_ACTION_CN.get(e.get("action"), e.get("action")),
                 "batch_id": e.get("batch_id"),
                 "status": C.status_cn(e.get("status")),
-                "role": e.get("role"),
+                "role": C.ROLE_LABEL.get(e.get("role"), e.get("role")),
                 "detail": " · ".join(extra) or "—",
             }
         )
@@ -2688,7 +2688,7 @@ def _h_batch(turn: Turn, ent: dict) -> None:
         badges=["批次总览", f"{len(batches)} 个", f"展示 {len(top)} 个"],
         metrics=[
             M("可见批次", len(batches), "个"),
-            M("待 Mini 审批", statuses.get("MINI_REVIEW", 0), "个", "warning" if statuses.get("MINI_REVIEW") else "normal"),
+            M("待锁单审批", statuses.get("MINI_REVIEW", 0), "个", "warning" if statuses.get("MINI_REVIEW") else "normal"),
             M("锁版中", sum(statuses.get(k, 0) for k in FROZEN), "个"),
             M("草稿", statuses.get("DRAFT", 0), "个"),
         ],

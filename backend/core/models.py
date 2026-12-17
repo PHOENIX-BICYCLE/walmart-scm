@@ -475,7 +475,7 @@ class RevisionBatch(Base):
     xlsx_filename: Mapped[str] = mapped_column(String(200), default="")
     eml_filename: Mapped[str] = mapped_column(String(200), default="")
     email_to: Mapped[str] = mapped_column(
-        String(200), default="Mini / Sandy (Walmart US D07)"
+        String(200), default="Walmart US D07 审批团队"
     )
     email_subject: Mapped[str] = mapped_column(String(240), default="")
     email_body: Mapped[str] = mapped_column(Text, default="")
@@ -484,7 +484,7 @@ class RevisionBatch(Base):
     stage1_email_status: Mapped[str] = mapped_column(
         String(24), default="DRAFT"
     )  # DRAFT / SENT / APPROVED / REJECTED
-    stage1_approver: Mapped[str] = mapped_column(String(64), default="Mini / Sandy")
+    stage1_approver: Mapped[str] = mapped_column(String(64), default="锁单审批人")
     stage1_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
     stage1_decided_at: Mapped[dt.datetime | None] = mapped_column(
         DateTime, nullable=True

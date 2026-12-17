@@ -116,12 +116,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
             className="role-avatar"
             style={{ backgroundColor: currentRole.accent }}
           >
-            {currentRole.name.slice(0, 1)}
+            {currentRole.avatar}
           </span>
           <div className="role-trigger-info">
             <div className="role-trigger-name">
               <strong>{currentRole.name}</strong>
-              <span>· {currentRole.title}</span>
+              {currentRole.title && <span>· {currentRole.title}</span>}
             </div>
             <div className="role-trigger-tag">
               <Shield size={11} />
@@ -156,12 +156,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     className="role-avatar small"
                     style={{ backgroundColor: item.accent }}
                   >
-                    {item.name.slice(0, 1)}
+                    {item.avatar}
                   </span>
                   <div className="role-option-text">
                     <div className="role-option-top">
                       <strong>{item.name}</strong>
-                      <span className="role-option-sub">{item.title}</span>
+                      {item.title && (
+                        <span className="role-option-sub">{item.title}</span>
+                      )}
                     </div>
                     <div className="role-option-desc">{item.tag}</div>
                   </div>
