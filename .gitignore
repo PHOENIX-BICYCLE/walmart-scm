@@ -39,3 +39,6 @@ Thumbs.db
 # Keep baseline source Excel files in private repo
 !backend/data/source/
 !backend/data/source/**
+
+# 部署用数据库连接串（不提交）
+scripts/db_url.txt

@@ -1,0 +1,10 @@
+[project]
+project_name = "walmart-scm"
+project_type = "web"
+requires = ["python-3.12"]
+project_id = "7720216828034711592"
+app_id = "7720237872280010793"
+
+[deploy]
+build = ["bash", "scripts/setup.sh"]
+run = ["bash", "scripts/run.sh"]
