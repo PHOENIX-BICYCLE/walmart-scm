@@ -15,6 +15,7 @@ import hmac
 import json
 import os
 import secrets
+import socket
 from pathlib import Path
 
 from fastapi import APIRouter, Header, HTTPException
@@ -26,6 +27,7 @@ from .rbac import ROLES as ALL
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 CODES_PATH = DATA_DIR / "lan_role_codes.json"
 HANDOUT_PATH = DATA_DIR / "内网岗位链接与口令分发单.txt"
+ROOT_HANDOUT_PATH = DATA_DIR.parents[1] / "内网岗位链接与口令分发单.txt"
 
 ROLE_NAMES_CN = {
     "ops_tang": "业务运营",
@@ -46,6 +48,36 @@ def is_lan_auth_enabled() -> bool:
 
 def _generate_code(length: int = 6) -> str:
     return "".join(secrets.choice(ALPHABET) for _ in range(length))
+
+
+def detect_lan_urls(port: int = 8098) -> list[str]:
+    """Detect non-loopback LAN IPv4 URLs in pure Python (no shell pipe needed)."""
+    ips: list[str] = []
+
+    def _add_ip(ip: str) -> None:
+        if (
+            ip
+            and not ip.startswith("127.")
+            and not ip.startswith("169.254.")
+            and ip != "0.0.0.0"
+            and ip not in ips
+        ):
+            ips.append(ip)
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            _add_ip(s.getsockname()[0])
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            _add_ip(str(info[4][0]))
+    except Exception:  # noqa: BLE001
+        pass
+
+    return [f"http://{ip}:{port}" for ip in ips]
 
 
 def ensure_role_codes(path: Path | None = None) -> dict[str, str]:
@@ -91,21 +123,26 @@ def verify_role_key(role: str | None, key: str | None, path: Path | None = None)
     return hmac.compare_digest(expected.encode("utf-8"), k.encode("utf-8"))
 
 
-def write_lan_handout(lan_urls: list[str], port: int = 8098) -> Path:
-    """Write a local (gitignored) distribution sheet with per-role LAN links & codes."""
+def write_lan_handout(
+    lan_urls: list[str] | None = None,
+    port: int = 8098,
+    also_write_root: bool = True,
+) -> Path:
+    """Write local (gitignored) distribution sheet with per-role LAN links & codes."""
     codes = ensure_role_codes()
-    base_url = lan_urls[0] if lan_urls else f"http://<本机内网IP>:{port}"
+    urls = [u for u in (lan_urls or []) if u] or detect_lan_urls(port)
+    base_url = urls[0] if urls else f"http://<本机内网IP>:{port}"
     lines = [
         "========================================================================",
         "  凤凰国际 · O-Agent 沃尔玛订单智能体 —— 内网岗位专属链接与口令分发单",
         "========================================================================",
-        "说明：请将下方对应岗位的「专属入口链接」和「6位岗位口令」单独发给对应负责人。",
+        "说明：请将下方对应岗位的「专属入口链接」和「6位岗位口令」通过飞书私聊单独发给对应负责人。",
         "      同事在自己电脑浏览器打开链接、输入一次口令即可绑定岗位（无法越权切换他人角色）。",
         "      注：如需重置某岗位口令，删除或编辑 backend/data/lan_role_codes.json 重启即可。",
         "",
     ]
-    if len(lan_urls) > 1:
-        lines.append("检测到的本机内网地址：" + "  /  ".join(lan_urls))
+    if len(urls) > 1:
+        lines.append("检测到的本机可用内网地址：" + "  /  ".join(urls))
         lines.append("")
     for r in ALL:
         cn = ROLE_NAMES_CN.get(r, r)
@@ -113,8 +150,14 @@ def write_lan_handout(lan_urls: list[str], port: int = 8098) -> Path:
         lines.append(f"  专属入口：{base_url}/?role={r}")
         lines.append(f"  岗位口令：{codes[r]}")
         lines.append("")
+    content = "\n".join(lines)
     HANDOUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    HANDOUT_PATH.write_text("\n".join(lines), encoding="utf-8")
+    HANDOUT_PATH.write_text(content, encoding="utf-8")
+    if also_write_root:
+        try:
+            ROOT_HANDOUT_PATH.write_text(content, encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
     return HANDOUT_PATH
 
 

@@ -1,3 +1,4 @@
+import os
 from contextlib import asynccontextmanager
 from importlib.util import find_spec
 from pathlib import Path
@@ -18,6 +19,8 @@ async def lifespan(app):
     run_seed()
     if lan_auth.is_lan_auth_enabled():
         lan_auth.ensure_role_codes()
+        if not os.environ.get("PHOENIX_LAN_CODES_PATH"):
+            lan_auth.write_lan_handout()
     yield
 
 
