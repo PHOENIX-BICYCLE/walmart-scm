@@ -156,6 +156,11 @@ def _export_payload(kind: str, batch_id: int | None, fmt: str = "xlsx") -> dict:
             f"batch_id={batch_id}&fmt={fmt}" if batch_id else f"fmt={fmt}"
         )
         filename = f"FINAL_PO_LIST_{batch_id or 'ALL'}.{'csv' if fmt == 'csv' else 'xlsx'}"
+    elif kind == "exceptions":
+        url = "/api/core/export/exceptions?" + (
+            f"batch_id={batch_id}&fmt={fmt}" if batch_id else f"fmt={fmt}"
+        )
+        filename = f"EXCEPTION_TRIAGE_LIST_{batch_id or 'LATEST'}.{'csv' if fmt == 'csv' else 'xlsx'}"
     else:
         url = "/api/core/export/customs?" + (
             f"batch_id={batch_id}&fmt={fmt}" if batch_id else f"fmt={fmt}"
@@ -1031,7 +1036,8 @@ def _revisions_reply(turn: Turn, res: dict, simulated: bool = True) -> None:
 
 def _h_exceptions(turn: Turn, ent: dict) -> None:
     role = turn.role
-    rows = turn.tool("ingestion.exceptions", "订单异常扫描", lambda db: ingestion.exceptions(db, role, 2))
+    snap_id = _int_or_none(turn.ctx.get("last_snapshot_id"))
+    rows = turn.tool("ingestion.exceptions", "订单异常扫描", lambda db: ingestion.exceptions(db, role, snap_id or 2))
     sev = Counter(r["severity"] for r in rows)
     rule = Counter(r["rule"] for r in rows)
     sev_rank = {"BLOCK": 0, "WARN": 1, "INFO": 2}
@@ -1061,16 +1067,17 @@ def _h_exceptions(turn: Turn, ent: dict) -> None:
             for r in top
         ],
     )
+    dim_sku = next((r["sku"] for r in ordered if r["rule"] in ("DIM_ANOMALY", "MASTER_MISSING")), "688933902")
     summary = (
-        f"12.8 客户快照（US-DEC08-2026）共扫描出 {len(rows)} 条异常：BLOCK {sev.get('BLOCK', 0)} 条、WARN {sev.get('WARN', 0)} 条、INFO {sev.get('INFO', 0)} 条；"
-        f"其中静默跳船期（SHIP_DATE_JUMP）{rule.get('SHIP_DATE_JUMP', 0)} 条、数量静默变化（QTY_SILENT_CHANGE）{rule.get('QTY_SILENT_CHANGE', 0)} 条。"
-        f"卡片按级别展示前 {len(top)} 条；可拉取 Revision Log 做双源比对确认已被客户修订覆盖的项，未报备变化（C 级）需人工仲裁。"
+        f"当前客户快照共扫描出 {len(rows)} 条待处理异常：BLOCK {sev.get('BLOCK', 0)} 条、WARN {sev.get('WARN', 0)} 条、INFO {sev.get('INFO', 0)} 条；"
+        f"其中静默跳船期（SHIP_DATE_JUMP）{rule.get('SHIP_DATE_JUMP', 0)} 条、数量静默变化（QTY_SILENT_CHANGE）{rule.get('QTY_SILENT_CHANGE', 0)} 条。\n"
+        "按《手册》规定，**异常单不会卡住其他正常批次**！你可以直接按下方快捷话术分 3 类一键处理：① 生成买手报错邮件并并行放行算柜；② 一句话修正录错的箱规体积；③ 拉取 Revision Log 比对跳船期。"
     )
     card = C.card(
         "table",
-        "订单异常与静默跳船期扫描 · 12.8 快照",
+        "订单异常与静默跳船期扫描",
         summary,
-        badges=["双源异常扫描", "12.8 客户快照", f"{len(rows)} 条", f"BLOCK {sev.get('BLOCK', 0)}"],
+        badges=["双源异常扫描", "异常不卡正常批次", f"{len(rows)} 条待处理", f"BLOCK {sev.get('BLOCK', 0)}"],
         metrics=[
             M("异常总数", len(rows), "条"),
             M("BLOCK 阻断", sev.get("BLOCK", 0), "条", "danger" if sev.get("BLOCK") else "normal"),
@@ -1081,6 +1088,7 @@ def _h_exceptions(turn: Turn, ent: dict) -> None:
         ],
         table_data=tbl,
         actions=[
+            OA.exception_download_action(role, snap_id or 2),
             A("mail-exc", "拉取邮箱最新 Revision Log", "secondary", "mail", {}, allowed=C.ALLOW_MAIL, role=role, canonical=OPS),
         ],
     )
@@ -1088,7 +1096,12 @@ def _h_exceptions(turn: Turn, ent: dict) -> None:
     turn.drawer = C.detail_drawer("异常明细（前 20 条）", tbl)
     turn.assistant = summary
     turn.tag = C.TAG_A2
-    turn.suggested = ["拉一下邮箱最新的 Revision Log", "今天有什么急事待拍板", "查一下印尼产地证核销和缺口"]
+    turn.suggested = [
+        "生成买手异常报错邮件并并行放行算柜",
+        f"修正 {dim_sku} 箱规 160x27x87",
+        "拉一下邮箱最新的 Revision Log",
+        "看看所有批次",
+    ]
 
 
 def _detect_kind(content: bytes, filename: str, batch_id=None) -> str:
@@ -1290,25 +1303,31 @@ def _line_level_reply(turn: Turn, res: dict, att: dict | None = None) -> None:
     )
     turn.cards.append(card)
     exc = res.get("exceptions") or []
+    snap_new = _int_or_none(res.get("snapshot_id"))
     if exc:
         turn.cards.append(
             C.card(
                 "table",
                 f"新快照异常扫描（{len(exc)} 条，展示前 10 条）",
-                "新快照自身的异常提示，按级别排序。",
-                badges=["新快照异常"],
+                "按《手册》规定，异常单不会阻断其他正常批次排柜；可下载下方《异常分流与买手报错单》或直接点下方快捷回复一键生成买手报错邮件、修正录错箱规。",
+                badges=["新快照异常", "异常不卡正常批次"],
                 table_data=C.table(
                     [("po", "PO"), ("sku", "SKU"), ("rule", "规则"), ("severity", "级别"), ("message", "说明"), ("suggestion", "建议")],
                     [{"po": e["po"], "sku": e["sku"], "rule": e["rule"], "severity": e["severity"], "message": e["message"], "suggestion": e["suggestion"]} for e in exc[:10]],
                 ),
-                actions=[],
+                actions=[OA.exception_download_action(turn.role, snap_new)],
             )
         )
     turn.drawer = C.detail_drawer("Line Level 差异明细", tbl)
     turn.assistant = summary
     turn.tag = C.TAG_A2
     turn.ctx["last_snapshot_id"] = res.get("snapshot_id")
-    turn.suggested = ["看看最近订单有什么异常和静默跳船期", "拉一下邮箱最新的 Revision Log", "输出最终版 PO LIST 对接飞书"]
+    turn.suggested = [
+        "怎么处理这些异常",
+        "生成买手异常报错邮件并并行放行算柜",
+        "拉一下邮箱最新的 Revision Log",
+        "看看所有批次",
+    ]
 
 
 def run_attachment(turn: Turn, att: dict, text: str) -> None:
@@ -2760,8 +2779,8 @@ def _h_batch(turn: Turn, ent: dict) -> None:
 def _do_export(turn: Turn, payload: dict) -> None:
     role = turn.role
     kind = payload.get("kind") or payload.get("export_kind") or "return"
-    if kind not in ("d7", "customs", "return", "po_list"):
-        raise HTTPException(422, "未知导出类型，仅支持 d7 / customs / return / po_list")
+    if kind not in ("d7", "customs", "return", "po_list", "exceptions"):
+        raise HTTPException(422, "未知导出类型，仅支持 d7 / customs / return / po_list / exceptions")
     fmt = payload.get("fmt") or "xlsx"
     if fmt not in ("xlsx", "csv"):
         raise HTTPException(422, "导出格式仅支持 xlsx / csv")
@@ -2799,6 +2818,11 @@ def _do_export(turn: Turn, payload: dict) -> None:
         )
         badges = ["最终版 PO LIST", fmt.upper(), "飞书看板标准表", "无单价脱敏"]
         btn = "下载最终版 PO LIST"
+    elif kind == "exceptions":
+        title = "订单异常分流与买手报错单已生成"
+        summary = f"异常分流与买手报错单（{fmt.upper()}，{size_kb} KB）已按最新快照生成，含异常分类、手册处置建议与可直接复制发给沃尔玛买手的英文报错说明。"
+        badges = ["异常报错单", fmt.upper(), "含买手英文话术"]
+        btn = "下载异常分流与买手报错单"
     else:
         scope = f"批次 {batch_id}" if batch_id else "全部可见批次"
         title = f"报关清单已生成 · {scope}"
@@ -2820,6 +2844,7 @@ def _do_export(turn: Turn, payload: dict) -> None:
         "return": "工厂返表",
         "customs": "报关清单",
         "po_list": "最终版 PO LIST",
+        "exceptions": "异常分流与买手报错单",
     }
     card = C.card(
         "receipt",
@@ -2834,9 +2859,9 @@ def _do_export(turn: Turn, payload: dict) -> None:
     turn.drawer = C.detail_drawer(title, detail_tbl)
     turn.assistant = summary
     turn.tag = C.TAG_A2
-    if batch_id:
+    if batch_id and kind != "exceptions":
         turn.ctx["batch_id"] = batch_id
-    turn.suggested = _next_prompts(role, batch_id) if batch_id else C.suggested_for(role)[:4]
+    turn.suggested = _next_prompts(role, batch_id) if (batch_id and kind != "exceptions") else C.suggested_for(role)[:4]
 
 
 def _h_export(turn: Turn, ent: dict, forced_kind: str | None) -> None:
@@ -2844,6 +2869,9 @@ def _h_export(turn: Turn, ent: dict, forced_kind: str | None) -> None:
     kind = forced_kind or NL.extract_export_kind(text)
     if kind == "po_list":
         OA.handle_po_list(turn, ent, text)
+        return
+    if kind == "exceptions":
+        _do_export(turn, {"kind": "exceptions", "batch_id": _int_or_none(turn.ctx.get("last_snapshot_id")), "fmt": "xlsx"})
         return
     batch_id = _int_or_none(ent.get("batch_id")) or (
         _int_or_none((ent.get("missing_batches") or [None])[0])
@@ -3035,6 +3063,8 @@ def _dispatch_chat(turn: Turn, intent: str, ent: dict, text: str) -> None:
         OA.handle_cancel_po(turn, ent, text, _no_batch_guidance)
     elif intent == "otif_delay":
         OA.handle_otif_delay(turn, ent, text, _no_batch_guidance)
+    elif intent == "resolve_exc":
+        OA.handle_resolve_exceptions(turn, ent, text)
     elif intent == "risk":
         _h_risk(turn, ent, text)
     elif intent == "revisions_mail":

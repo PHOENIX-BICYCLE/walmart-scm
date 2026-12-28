@@ -128,6 +128,10 @@ def report(db, role, kind, batch_id=None, fmt="xlsx"):
         from .po_list import export_po_list_bytes
 
         return export_po_list_bytes(db, role, batch_id=batch_id, fmt=fmt)
+    elif kind == "exceptions":
+        from .po_list import export_exceptions_bytes
+
+        return export_exceptions_bytes(db, role, snapshot_id=batch_id, fmt=fmt)
     else:
         raise HTTPException(404)
 

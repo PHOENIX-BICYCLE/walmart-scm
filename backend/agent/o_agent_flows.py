@@ -713,3 +713,195 @@ def handle_otif_delay(turn, ent: dict, text: str, no_batch_fn) -> None:
         turn.suggested = [f"{bid} 已查有替代保期船期可按时出运", "输出最终版 PO LIST 对接飞书"]
     else:
         turn.suggested = [f"新品延期 {delay_days} 天拆柜重算", f"生成 {bid} 的 D7 修订表", "输出最终版 PO LIST 对接飞书"]
+
+
+def exception_download_action(role: str, snap_id: int | None = None) -> dict:
+    qs = f"?batch_id={snap_id}&fmt=xlsx" if snap_id else "?fmt=xlsx"
+    return A(
+        f"dl-exceptions-{snap_id or 'latest'}",
+        "下载异常分流与买手报错单 (.xlsx)",
+        "primary",
+        "export",
+        {
+            "kind": "exceptions",
+            "batch_id": snap_id,
+            "fmt": "xlsx",
+            "download_url": f"/api/core/export/exceptions{qs}",
+            "filename": f"EXCEPTION_TRIAGE_LIST_{snap_id or 'LATEST'}.xlsx",
+        },
+        role=role,
+    )
+
+
+def handle_resolve_exceptions(turn, ent: dict, text: str) -> None:
+    """Conversational 1-sentence exception triage & resolution for Operations."""
+    role = turn.role
+    low = text.lower()
+    snap_id = turn.ctx.get("last_snapshot_id")
+
+    if ent.get("lwh_cm") or ent.get("unit_cbm") or any(w in low for w in ("箱规", "长宽高", "cbm", "体积")):
+        mode = "fix_dim"
+    elif any(w in low for w in ("报错邮件", "买手报错", "买手异常", "邮件草稿", "生成报错")):
+        mode = "mail_draft"
+    elif any(w in low for w in ("放行", "解除阻断", "并行算柜", "已发邮件")):
+        mode = "waive" if (ent.get("po") or ent.get("batch_id") or ent.get("sku")) else "mail_draft"
+    else:
+        mode = "guide"
+
+    res = turn.tool(
+        "po_list.triage_and_resolve_exceptions",
+        "异常分类处置与并行放行",
+        lambda db: pl.triage_and_resolve_exceptions(
+            db,
+            role,
+            mode=mode,
+            sku=ent.get("sku"),
+            lwh_cm=ent.get("lwh_cm"),
+            unit_cbm=ent.get("unit_cbm"),
+            po=ent.get("po"),
+            batch_id=ent.get("batch_id"),
+            snapshot_id=snap_id,
+            note=text,
+        ),
+    )
+    dl_act = exception_download_action(role, snap_id)
+
+    if mode == "fix_dim":
+        dim_str = (
+            f"（长宽高 {res['lwh_cm'][0]:g}×{res['lwh_cm'][1]:g}×{res['lwh_cm'][2]:g} cm）"
+            if res.get("lwh_cm")
+            else ""
+        )
+        summary_txt = (
+            f"已将车型 **{res['sku']}** 的单台体积修正为 **{res['unit_cbm']} CBM**{dim_str}，"
+            f"同步更新 {res['updated_po_lines']} 条订单行与主数据，自动消除 **{res['resolved_count']} 条**箱规阻断异常"
+            + (f"，并解锁 **{res['unblocked_batches']} 个**待算柜批次！" if res["unblocked_batches"] else "。")
+            + f"当前剩余待处理异常 {res['remaining_open']} 条。"
+        )
+        turn.cards.append(
+            C.card(
+                "receipt",
+                f"箱规异常已修正闭环 · Item {res['sku']}",
+                summary_txt,
+                badges=["箱规修正", f"{res['unit_cbm']} CBM", f"消除 {res['resolved_count']} 条阻断"],
+                metrics=[
+                    M("车型 Item", res["sku"]),
+                    M("修正后单台体积", res["unit_cbm"], "CBM", "success"),
+                    M("消除阻断条数", res["resolved_count"], "条", "success"),
+                    M("新解锁批次数", res["unblocked_batches"], "批"),
+                    M("剩余待处理异常", res["remaining_open"], "条"),
+                ],
+                actions=[dl_act],
+            )
+        )
+        turn.assistant = summary_txt
+        turn.suggested = ["看看最近订单有什么异常和静默跳船期", "生成买手异常报错邮件并并行放行算柜", "看看所有批次"]
+        return
+
+    if mode == "mail_draft":
+        tbl = C.table(
+            [("po", "PO号"), ("sku", "错误Item NBR"), ("rule_cn", "异常原因"), ("qty", "数量"), ("message", "核对说明")],
+            res["rows"],
+        )
+        summary_txt = (
+            f"已按《手册》第 3 章「**报错与算柜并行，不等买手回邮件**」原则，将 **{res['handled_count']} 条**买手侧下错单异常（产地 Item 错配 / 渠道错配 / 新品返单）标记为「已出报错邮件·并行跟进」，"
+            f"并自动解除关联批次阻断（新放行 {res['unblocked_batches']} 个批次可正常算柜）。下方已生成可直接复制发给沃尔玛买手的报错邮件正文："
+        )
+        turn.cards.append(
+            C.card(
+                "receipt",
+                "买手报错邮件草稿已生成 · 已并行放行算柜",
+                summary_txt,
+                badges=["报错与算柜并行", f"已标记 {res['handled_count']} 条", "不卡正常算柜"],
+                metrics=[
+                    M("已生成报错项", res["handled_count"], "条", "success"),
+                    M("并行解锁批次", res["unblocked_batches"], "批", "success"),
+                    M("剩余待处理异常", res["remaining_open"], "条"),
+                ],
+                table_data=tbl if res["rows"] else None,
+                actions=[dl_act],
+            )
+        )
+        turn.assistant = summary_txt + f"\n\n```text\n{res['email_draft']}\n```"
+        turn.suggested = ["修正 688933902 箱规 160x27x87", "拉一下邮箱最新的 Revision Log", "看看所有批次"]
+        return
+
+    if mode == "waive":
+        summary_txt = (
+            f"已对 **{res['scope']}** 共 **{res['handled_count']} 条**异常登记业务核认放行，按手册并行推进算柜"
+            + (f"（新解锁 {res['unblocked_batches']} 个批次）" if res["unblocked_batches"] else "")
+            + f"；当前剩余待处理异常 {res['remaining_open']} 条。"
+        )
+        turn.cards.append(
+            C.card(
+                "receipt",
+                f"异常已核认并行放行 · {res['scope']}",
+                summary_txt,
+                badges=["并行放行", res["scope"], f"处理 {res['handled_count']} 条"],
+                metrics=[
+                    M("放行范围", res["scope"]),
+                    M("处理条数", res["handled_count"], "条", "success"),
+                    M("并行解锁批次", res["unblocked_batches"], "批"),
+                    M("剩余异常", res["remaining_open"], "条"),
+                ],
+                actions=[dl_act],
+            )
+        )
+        turn.assistant = summary_txt
+        turn.suggested = ["看看所有批次", "帮我算一下 260 悦驰的柜子", "输出最终版 PO LIST 对接飞书"]
+        return
+
+    # mode == "guide": 3-bucket zero-learning-cost operational guide
+    sample_sku = (res["dim_skus"] or ["688933902"])[0]
+    guide_rows = [
+        {
+            "bucket": "① 买手下错单类（产地/渠道/新品返单）",
+            "count": f"{res['buyer_cnt']} 条",
+            "sop": "按手册§3：发邮件让买手重下新号，同时照常并行算柜（不等回信）",
+            "say": "生成买手异常报错邮件并并行放行算柜",
+        },
+        {
+            "bucket": "② 箱规/体积主数据录错类（BLOCK）",
+            "count": f"{res['dim_cnt']} 条",
+            "sop": f"核对正确厘米长宽高后一句话修正（如 {sample_sku} 的 270cm 实为 27cm）",
+            "say": f"修正 {sample_sku} 箱规 160x27x87",
+        },
+        {
+            "bucket": "③ 船期静默跳期 / 数量静默变化",
+            "count": f"{res['rev_cnt']} 条",
+            "sop": "拉取或拖入 Revision Log 做双源比对；已锁单批次受 423 自动保护",
+            "say": "拉一下邮箱最新的 Revision Log",
+        },
+    ]
+    tbl = C.table(
+        [("bucket", "异常类型（共3类）"), ("count", "当前待办"), ("sop", "手册标准处理方式"), ("say", "你只需直接对我说")],
+        guide_rows,
+    )
+    ready_sample = "、".join(f"#{b}" for b in res["sample_ready_batches"]) or "暂无"
+    summary_txt = (
+        f"别担心！上传 `Line Level` 扫出异常后，**完全不会卡住其他正常批次**——当前已有 **{res['ready_batch_count']} 个正常批次**（如 {ready_sample} 等）可直接往下算柜、出 D7 和锁单！"
+        f"针对扫出的 {res['total_open']} 条异常，我已按手册帮你分成 3 类，你只需点下方任一句话就能逐类清掉（或直接下载下方《异常分流与买手报错单 .xlsx》）："
+    )
+    turn.cards.append(
+        C.card(
+            "table",
+            "上传订单表提示异常 · 3 步无脑分流处置指南",
+            summary_txt,
+            badges=["异常不卡正常批次", f"{res['ready_batch_count']} 批可直接算柜", f"待处理 {res['total_open']} 条"],
+            metrics=[
+                M("可直接算柜批次", res["ready_batch_count"], "批", "success"),
+                M("买手错单(并行报错)", res["buyer_cnt"], "条", "warning" if res["buyer_cnt"] else "normal"),
+                M("箱规录错(一句话修)", res["dim_cnt"], "条", "danger" if res["dim_cnt"] else "normal"),
+                M("跳船期/改数(比对RevLog)", res["rev_cnt"], "条"),
+            ],
+            table_data=tbl,
+            actions=[dl_act],
+        )
+    )
+    turn.assistant = summary_txt
+    turn.suggested = [
+        "生成买手异常报错邮件并并行放行算柜",
+        f"修正 {sample_sku} 箱规 160x27x87",
+        "拉一下邮箱最新的 Revision Log",
+        "看看所有批次",
+    ]

@@ -358,3 +358,38 @@ def test_lan_multi_user_role_key_enforcement(client, tmp_path, monkeypatch):
         ).status_code
         == 401
     )
+
+
+def test_conversational_exception_triage_fix_dim_and_buyer_mail(client):
+    # 1. Ops asks what to do when upload prompts exceptions -> 3-bucket guide + XLSX download action
+    guide = chat(client, "ops_tang", "业务运营上传表单提示了异常后怎么办")
+    assert_reply_shape(guide, "ops_tang")
+    assert guide["cards"][0]["card_type"] == "table"
+    assert "不会卡住其他正常批次" in guide["assistant_message"]
+    dl_urls = [a.get("payload", {}).get("download_url", "") for a in guide["cards"][0]["actions"]]
+    assert any("/api/core/export/exceptions" in u for u in dl_urls)
+
+    # Verify exception triage XLSX export downloads cleanly and RBAC blocks factory
+    exc_xlsx = client.get(CORE + "export/exceptions?fmt=xlsx", headers={"X-Role": "ops_tang"})
+    assert exc_xlsx.status_code == 200 and exc_xlsx.content[:2] == b"PK"
+    assert client.get(CORE + "export/exceptions?fmt=xlsx", headers={"X-Role": "factory_yc"}).status_code == 403
+
+    # 2. Factory cannot modify master box dimensions
+    fac_fix = chat(client, "factory_yc", "修正 688933902 箱规 160x27x87")
+    assert fac_fix["cards"][0]["card_type"] == "error"
+
+    # 3. Ops fixes 688933902 typo (160x270x87 -> 160x27x87 = 0.3758 CBM) in one sentence
+    before_cnt = len(ok(client.get(CORE + "exceptions", headers={"X-Role": "ops_tang"})))
+    fix_rep = chat(client, "ops_tang", "修正 688933902 箱规 160x27x87")
+    assert_reply_shape(fix_rep, "ops_tang")
+    assert "0.3758 CBM" in fix_rep["assistant_message"]
+    after_dim_cnt = len(ok(client.get(CORE + "exceptions", headers={"X-Role": "ops_tang"})))
+    assert after_dim_cnt < before_cnt
+
+    # 4. Ops generates buyer error email & parallel packing release in one sentence
+    mail_rep = chat(client, "ops_tang", "生成买手异常报错邮件并并行放行算柜")
+    assert_reply_shape(mail_rep, "ops_tang")
+    assert "Subject:" in mail_rep["assistant_message"]
+    after_mail_cnt = len(ok(client.get(CORE + "exceptions", headers={"X-Role": "ops_tang"})))
+    assert after_mail_cnt <= after_dim_cnt
+

@@ -62,16 +62,21 @@ def stats(db):
 
 def exceptions(db, role, snapshot_id=2):
     require(role, OPS, MINI, BOSS)
+    if snapshot_id is None:
+        latest = db.query(OrderSnapshot).order_by(OrderSnapshot.id.desc()).first()
+        snapshot_id = latest.id if latest else 2
     return [
         dict(
+            id=x.id,
             po=x.po_nbr,
             sku=x.item_number,
             rule=x.rule_code,
             severity=x.severity,
             message=x.message,
             suggestion=x.suggestion,
+            disposition=x.disposition,
         )
-        for x in db.query(PoException).filter_by(snapshot_id=snapshot_id)
+        for x in db.query(PoException).filter_by(snapshot_id=snapshot_id, disposition="OPEN")
     ]
 
 

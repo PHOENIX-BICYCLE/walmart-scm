@@ -1069,3 +1069,337 @@ def otif_delay_workflow(
         "otif_steps": steps,
         "feishu_event": feishu_event,
     }
+
+
+RULE_CN = {
+    "ORIGIN_MISMATCH": "产地Item错配（需买手重下新号）",
+    "CHANNEL_MISMATCH": "渠道错配（Omni/Store vs Dotcom）",
+    "NEW_ITEM_REORDER": "新品首单未出即返单",
+    "DIM_ANOMALY": "箱规/体积单位录错（阻塞算柜）",
+    "MASTER_MISSING": "主数据缺箱规体积",
+    "SHIP_DATE_JUMP": "船期静默跳期（待比对RevLog）",
+    "QTY_SILENT_CHANGE": "数量静默变化（待比对RevLog）",
+    "LOADING_UNREGISTERED": "未进装柜车型表（按Quote折算）",
+}
+
+
+def _latest_snapshot_id(db, snapshot_id: int | None = None) -> int:
+    from .models import OrderSnapshot
+
+    if snapshot_id is not None:
+        return int(snapshot_id)
+    latest = db.query(OrderSnapshot).order_by(OrderSnapshot.id.desc()).first()
+    return int(latest.id) if latest else 2
+
+
+def _recompute_unlocked_batch_blocks(db) -> int:
+    """Recompute line['blocked'] and unit_cbm on all non-FROZEN batches after exception triage/fix."""
+    open_block_lines = {
+        x.po_line_id
+        for x in db.query(PoException).filter_by(severity="BLOCK", disposition="OPEN")
+        if x.po_line_id
+    }
+    unblocked_batches = 0
+    for b in db.query(Batch).order_by(Batch.id):
+        if b.status in FROZEN or b.status == "CANCELLED":
+            continue
+        had_block = any(ln.get("blocked") for ln in b.lines)
+        new_lines = []
+        changed = False
+        for ln in b.lines:
+            pl_obj = db.get(PoLine, ln["line_id"])
+            cbm = pl_obj.unit_cbm if (pl_obj and pl_obj.unit_cbm) else ln.get("unit_cbm")
+            blk = (ln["line_id"] in open_block_lines) or (not cbm) or (int(ln.get("qty") or 0) <= 0)
+            if blk != bool(ln.get("blocked")) or cbm != ln.get("unit_cbm"):
+                changed = True
+            new_lines.append({**ln, "unit_cbm": cbm, "blocked": blk})
+        if changed:
+            b.lines = new_lines
+            if had_block and not any(x["blocked"] for x in new_lines):
+                unblocked_batches += 1
+    return unblocked_batches
+
+
+def export_exceptions_bytes(
+    db, role: str, snapshot_id: int | None = None, fmt: str = "xlsx"
+) -> bytes:
+    """Export categorized exceptions + copy-paste buyer error report table (.xlsx or .csv)."""
+    require(role, OPS, MINI, BOSS)
+    sid = _latest_snapshot_id(db, snapshot_id)
+    excs = (
+        db.query(PoException)
+        .filter_by(snapshot_id=sid)
+        .order_by(PoException.disposition, PoException.severity, PoException.rule_code, PoException.po_nbr)
+        .all()
+    )
+    cols = [
+        "处理状态",
+        "异常分类",
+        "级别",
+        "PO号",
+        "Item NBR",
+        "工厂",
+        "目的港",
+        "数量",
+        "异常原因说明",
+        "手册标准处置动作",
+        "可复制发买手报错说明(EN)",
+    ]
+    rows_out = []
+    for ex in excs:
+        disp_cn = {
+            "OPEN": "🔴 待处理",
+            "SENT_TO_D7": "🟡 已出报错邮件·并行算柜中",
+            "WAIVED": "🟢 已核认放行",
+            "RESOLVED": "✅ 已修正闭环",
+        }.get(ex.disposition, ex.disposition)
+        en_mail = ""
+        if ex.rule_code == "ORIGIN_MISMATCH":
+            en_mail = f"PO {ex.po_nbr} (Item {ex.item_number}): Origin item mismatch (ordered under legacy CN item). Please cancel & reissue under active ID item."
+        elif ex.rule_code == "CHANNEL_MISMATCH":
+            en_mail = f"PO {ex.po_nbr} (Item {ex.item_number}): Channel mismatch vs item attribute. Please confirm or reissue PO."
+        elif ex.rule_code == "NEW_ITEM_REORDER":
+            en_mail = f"PO {ex.po_nbr} (Item {ex.item_number}): Reorder placed before 1st shipment ATD. Please confirm ship window."
+        rows_out.append(
+            [
+                disp_cn,
+                RULE_CN.get(ex.rule_code, ex.rule_code),
+                ex.severity,
+                ex.po_nbr,
+                ex.item_number,
+                ex.factory_code,
+                ex.destination_port,
+                ex.qty,
+                ex.message,
+                ex.disposition_note or ex.suggestion,
+                en_mail,
+            ]
+        )
+
+    def safe_cell(v):
+        if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@")):
+            return "'" + v
+        return v
+
+    safe_rows = [[safe_cell(v) for v in r] for r in rows_out]
+    if fmt == "csv":
+        s = StringIO()
+        w = csv.writer(s)
+        w.writerow(cols)
+        w.writerows(safe_rows)
+        return s.getvalue().encode("utf-8-sig")
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "订单异常分流与买手报错单"
+    hdr_fill = PatternFill("solid", fgColor="1E3A8A")
+    hdr_font = Font(color="FFFFFF", bold=True)
+    ws.append(cols)
+    for cell in ws[1]:
+        cell.fill = hdr_fill
+        cell.font = hdr_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    for r in safe_rows:
+        ws.append(r)
+    for idx, width in enumerate([18, 24, 10, 14, 14, 10, 20, 10, 44, 34, 52], start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = width
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def triage_and_resolve_exceptions(
+    db,
+    role: str,
+    *,
+    mode: str,
+    sku: str | None = None,
+    lwh_cm: tuple[float, float, float] | None = None,
+    unit_cbm: float | None = None,
+    po: str | None = None,
+    batch_id: int | None = None,
+    snapshot_id: int | None = None,
+    note: str = "",
+) -> dict:
+    """Conversational exception handling per Manual §3 & §12.1:
+    - 'guide': read-only 3-bucket triage + count of ready-to-pack batches
+    - 'mail_draft': generate copy-paste Walmart buyer error email & release buyer-error blocks for parallel packing
+    - 'fix_dim': fix SKU L*W*H (cm) or unit_cbm, update SkuMaster/PoLine/Batch, and resolve DIM_ANOMALY
+    - 'waive': acknowledge & release specific PO / batch / SKU exceptions for parallel packing
+    """
+    sid = _latest_snapshot_id(db, snapshot_id)
+    if mode == "guide":
+        require(role, OPS, MINI, BOSS)
+    else:
+        require(role, OPS, MINI)
+
+    if mode == "fix_dim":
+        if not sku:
+            raise HTTPException(422, "请指明要修正箱规的 9 位 Item NBR（如：修正 688933902 箱规 160x27x87）")
+        if lwh_cm:
+            l_v, w_v, h_v = lwh_cm
+            cbm = round((l_v * w_v * h_v) / 1_000_000.0, 4)
+        elif unit_cbm is not None:
+            l_v = w_v = h_v = None
+            cbm = round(float(unit_cbm), 4)
+        else:
+            raise HTTPException(422, f"请提供车型 {sku} 的正确箱规长宽高（cm）或单台 CBM（如：修正 {sku} 箱规 160x27x87）")
+        if not (0.005 <= cbm <= 2.5):
+            raise HTTPException(422, f"折算单台体积 {cbm} CBM 超出合理范围（0.005 ~ 2.5 CBM），请核对单位是否为厘米(cm)")
+
+        for sm in db.query(SkuMaster).filter(
+            (SkuMaster.primary_item_number == sku)
+            | (SkuMaster.cn_item_number == sku)
+            | (SkuMaster.id_item_number == sku)
+        ):
+            if lwh_cm:
+                sm.box_l_cm, sm.box_w_cm, sm.box_h_cm = l_v, w_v, h_v
+            sm.cbm_actual = cbm
+            sm.cbm_booking = cbm
+            sm.cbm_source = "MANUAL_FIX"
+            sm.dim_anomaly_note = ""
+
+        updated_lines = 0
+        for pl_obj in db.query(PoLine).filter_by(item_number=sku):
+            pl_obj.unit_cbm = cbm
+            pl_obj.line_cbm = round(cbm * (pl_obj.qty_original or 0), 4)
+            updated_lines += 1
+
+        resolved_cnt = 0
+        fix_note = f"业务对话修正箱规体积为 {cbm} CBM" + (
+            f" ({lwh_cm[0]:g}×{lwh_cm[1]:g}×{lwh_cm[2]:g} cm)" if lwh_cm else ""
+        )
+        for ex in db.query(PoException).filter(
+            PoException.item_number == sku,
+            PoException.rule_code.in_(("DIM_ANOMALY", "MASTER_MISSING", "LOADING_UNREGISTERED")),
+            PoException.disposition == "OPEN",
+        ):
+            ex.disposition = "RESOLVED"
+            ex.disposition_note = fix_note
+            resolved_cnt += 1
+
+        unblocked = _recompute_unlocked_batch_blocks(db)
+        db.commit()
+        remain = db.query(PoException).filter_by(snapshot_id=sid, disposition="OPEN").count()
+        return {
+            "mode": "fix_dim",
+            "sku": sku,
+            "unit_cbm": cbm,
+            "lwh_cm": lwh_cm,
+            "resolved_count": resolved_cnt,
+            "updated_po_lines": updated_lines,
+            "unblocked_batches": unblocked,
+            "remaining_open": remain,
+        }
+
+    if mode == "mail_draft":
+        q = db.query(PoException).filter(
+            PoException.snapshot_id == sid,
+            PoException.disposition == "OPEN",
+            PoException.rule_code.in_(("ORIGIN_MISMATCH", "CHANNEL_MISMATCH", "NEW_ITEM_REORDER")),
+        )
+        if po:
+            q = q.filter(PoException.po_nbr == po)
+        targets = q.order_by(PoException.po_nbr).all()
+        mail_lines_en = []
+        mail_rows = []
+        for ex in targets:
+            ex.disposition = "SENT_TO_D7"
+            ex.disposition_note = "已生成买手报错邮件，按手册§3并行推进算柜"
+            mail_rows.append(
+                {
+                    "po": ex.po_nbr,
+                    "sku": ex.item_number,
+                    "rule_cn": RULE_CN.get(ex.rule_code, ex.rule_code),
+                    "qty": ex.qty,
+                    "message": ex.message,
+                }
+            )
+            mail_lines_en.append(
+                f"- PO {ex.po_nbr} | Item {ex.item_number} (Qty {ex.qty}): {ex.message}"
+            )
+        unblocked = _recompute_unlocked_batch_blocks(db)
+        db.commit()
+        remain = db.query(PoException).filter_by(snapshot_id=sid, disposition="OPEN").count()
+        sample_en = "\n".join(mail_lines_en[:12]) or "- (No open buyer-side PO/Item mismatch)"
+        if len(mail_lines_en) > 12:
+            sample_en += f"\n- ... (Total {len(mail_lines_en)} lines, see attached Excel)"
+        email_draft = (
+            "Subject: [Action Required] Walmart PO Item/Channel Exception Confirmation - Phoenix\n\n"
+            "Hi Buyer Team,\n"
+            "During our PO validation on the latest Line Level report, we identified the following PO(s) with Item Origin / Channel / Reorder exceptions:\n"
+            f"{sample_en}\n\n"
+            "Could you please review and reissue the corrected PO(s)? Meanwhile, we are proceeding with container planning in parallel to protect your ship window.\n"
+            "Best regards,\nPhoenix Operations"
+        )
+        return {
+            "mode": "mail_draft",
+            "handled_count": len(targets),
+            "unblocked_batches": unblocked,
+            "remaining_open": remain,
+            "email_draft": email_draft,
+            "rows": mail_rows[:15],
+        }
+
+    if mode == "waive":
+        q = db.query(PoException).filter(
+            PoException.snapshot_id == sid,
+            PoException.disposition == "OPEN",
+        )
+        scope = "指定异常"
+        if batch_id:
+            b = db.get(Batch, batch_id)
+            if not b:
+                raise HTTPException(404, f"未找到批次 #{batch_id}")
+            lids = [int(ln["line_id"]) for ln in b.lines]
+            q = q.filter(PoException.po_line_id.in_(lids))
+            scope = f"批次 #{batch_id}"
+        elif po:
+            q = q.filter(PoException.po_nbr == po)
+            scope = f"PO {po}"
+        elif sku:
+            q = q.filter(PoException.item_number == sku)
+            scope = f"Item {sku}"
+        else:
+            # Never blindly waive missing/corrupt CBM — only waive non-dimension anomalies so solver still has valid CBM
+            q = q.filter(~PoException.rule_code.in_(("DIM_ANOMALY", "MASTER_MISSING")))
+            scope = "全部非箱规类告警/阻断"
+        targets = q.all()
+        clean_note = (note or "业务核认已并行报错跟进，放行算柜").strip()[:180]
+        for ex in targets:
+            ex.disposition = "WAIVED"
+            ex.disposition_note = clean_note
+        unblocked = _recompute_unlocked_batch_blocks(db)
+        db.commit()
+        remain = db.query(PoException).filter_by(snapshot_id=sid, disposition="OPEN").count()
+        return {
+            "mode": "waive",
+            "scope": scope,
+            "handled_count": len(targets),
+            "unblocked_batches": unblocked,
+            "remaining_open": remain,
+        }
+
+    # mode == "guide": 3-bucket summary + ready batches
+    open_excs = db.query(PoException).filter_by(snapshot_id=sid, disposition="OPEN").all()
+    by_rule = Counter(x.rule_code for x in open_excs)
+    dim_skus = sorted({x.item_number for x in open_excs if x.rule_code in ("DIM_ANOMALY", "MASTER_MISSING")})
+    buyer_cnt = sum(by_rule[k] for k in ("ORIGIN_MISMATCH", "CHANNEL_MISMATCH", "NEW_ITEM_REORDER"))
+    dim_cnt = sum(by_rule[k] for k in ("DIM_ANOMALY", "MASTER_MISSING"))
+    rev_cnt = sum(by_rule[k] for k in ("SHIP_DATE_JUMP", "QTY_SILENT_CHANGE"))
+    ready_batches = [
+        b.id
+        for b in db.query(Batch).order_by(Batch.id)
+        if b.status in ("DRAFT", "PLANNING", "MINI_REVIEW") and not any(ln.get("blocked") for ln in b.lines)
+    ]
+    return {
+        "mode": "guide",
+        "snapshot_id": sid,
+        "total_open": len(open_excs),
+        "buyer_cnt": buyer_cnt,
+        "dim_cnt": dim_cnt,
+        "dim_skus": dim_skus,
+        "rev_cnt": rev_cnt,
+        "ready_batch_count": len(ready_batches),
+        "sample_ready_batches": ready_batches[:6],
+    }

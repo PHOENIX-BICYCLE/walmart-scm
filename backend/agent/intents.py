@@ -23,6 +23,7 @@ INTENTS = (
     "revisions_mail",
     "revlog_stage",
     "exceptions",
+    "resolve_exc",
     "solve",
     "lock",
     "reject",
@@ -342,10 +343,26 @@ def extract_sku_quantities(text: str) -> dict[str, int]:
     return out
 
 
+def extract_lwh_and_cbm(text: str) -> tuple[tuple[float, float, float] | None, float | None]:
+    """Extract L*W*H (cm) such as '160x27x87' / '160*27*87' / '160×27×87' or unit_cbm '0.38'."""
+    m = re.search(
+        r"(?<!\d)(\d{1,3}(?:\.\d+)?)\s*[*xX×]\s*(\d{1,3}(?:\.\d+)?)\s*[*xX×]\s*(\d{1,3}(?:\.\d+)?)(?:\s*(?:cm|厘米))?",
+        text,
+    )
+    if m:
+        return (float(m.group(1)), float(m.group(2)), float(m.group(3))), None
+    mc = re.search(r"(?:体积|cbm|CBM)\s*(?:改成|改为|设为|为|=|:|：)?\s*(0\.\d{2,4}|[12]\.\d{1,4})", text)
+    if mc:
+        return None, float(mc.group(1))
+    return None, None
+
+
 def extract_export_kind(text: str) -> str:
     low = text.lower()
     if "po list" in low or "polist" in low or "po_list" in low or "最终版" in text:
         return "po_list"
+    if "异常" in text or "报错单" in text:
+        return "exceptions"
     if "d7" in low or "修订表" in text:
         return "d7"
     if "报关" in text or "清关" in text or "customs" in low:
@@ -400,6 +417,30 @@ def classify_intent(text: str, ent: dict) -> str:
         return "plan"
     if has("回填", "实装", "工厂实报"):
         return "feedback"
+    if (
+        (has("箱规", "长宽高", "cbm", "体积") and (ent.get("lwh_cm") or ent.get("unit_cbm") or has("修正", "修改", "改成", "改为")))
+        or has(
+            "异常怎么办",
+            "提示异常怎么办",
+            "提示了异常",
+            "怎么处理异常",
+            "怎么处理这些异常",
+            "处理这些异常",
+            "处理异常",
+            "解决异常",
+            "买手异常报错",
+            "异常报错邮件",
+            "生成报错邮件",
+            "买手报错",
+            "放行异常",
+            "并行放行",
+            "并行算柜",
+            "解除阻断",
+            "放行阻断",
+        )
+        or (has("放行") and has("po", "异常", "算柜", "阻断", "错配"))
+    ):
+        return "resolve_exc"
     if has("修改数量", "改数量", "调整数量", "编辑数量", "数量调整") or (
         has("改成", "改为", "调整为", "调成") and (ent.get("quantities") or ent.get("sku_quantities"))
     ):
@@ -450,7 +491,7 @@ def classify_intent(text: str, ent: dict) -> str:
         return "revlog_stage"
     if has("超期预警", "7类预警", "7 类预警", "七类预警", "今日预警", "有哪些预警", "下单预警", "算柜超时", "邮件超时", "close date", "关单日", "等谁回复", "卡在哪"):
         return "sla_warnings"
-    if has("异常", "静默", "跳船", "跳期", "例外", "exception", "双源比对", "订单扫描"):
+    if has("异常", "静默", "跳船", "跳期", "例外", "exception", "双源比对", "订单扫描") and not has("导出", "下载"):
         return "exceptions"
 
     # ---- 3. certificates / virtual / reverse / allocate ------------------
@@ -529,6 +570,7 @@ def parse(
     context = context or {}
     visible_batches = visible_batches or []
     batch_ids, missing = extract_batches(text, all_batch_ids)
+    lwh_cm, unit_cbm = extract_lwh_and_cbm(text)
     ent: dict = {
         "batch_ids": batch_ids,
         "missing_batches": missing,
@@ -548,6 +590,8 @@ def parse(
         "wants_recommended": False,
         "quantities": extract_quantities(text, line_ids),
         "sku_quantities": extract_sku_quantities(text),
+        "lwh_cm": lwh_cm,
+        "unit_cbm": unit_cbm,
         "port": extract_port(text, [str(b.get("key", "")).split(":")[2] for b in visible_batches if b.get("key")]),
     }
     ent["_batch_explicit"] = bool(batch_ids) or bool(missing)
