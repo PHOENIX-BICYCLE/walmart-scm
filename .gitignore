@@ -7,10 +7,9 @@ venv/
 .pytest_cache/
 .ruff_cache/
 
-# Frontend dependencies & build outputs
+# Frontend dependencies & cache (keep pre-built frontend/dist tracked for zero-Node Windows deployment)
 frontend/node_modules/
 node_modules/
-frontend/dist/
 frontend/.vite/
 *.local
 

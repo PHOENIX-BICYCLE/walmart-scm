@@ -12,12 +12,45 @@ echo   Bind: http://0.0.0.0:%PORT%  [Local: http://127.0.0.1:%PORT%]
 echo   Note: Demo role-switcher - use on trusted local/LAN networks only.
 echo ========================================================================
 
+set "PY_CMD="
+if exist "backend\.venv\Scripts\python.exe" set "PY_CMD=backend\.venv\Scripts\python.exe"
+if not "%PY_CMD%"=="" goto :found_py
+
+if exist ".venv\Scripts\python.exe" set "PY_CMD=.venv\Scripts\python.exe"
+if not "%PY_CMD%"=="" goto :found_py
+
 py -3.12 --version >nul 2>&1
-if errorlevel 1 (
-    echo [ERROR] Python 3.12 ^(py -3.12^) not found. Please install Python 3.12.
-    if /I not "%PHOENIX_NO_PAUSE%"=="1" pause
-    exit /b 1
-)
+if not errorlevel 1 set "PY_CMD=py -3.12"
+if not "%PY_CMD%"=="" goto :found_py
+
+py -3.11 --version >nul 2>&1
+if not errorlevel 1 set "PY_CMD=py -3.11"
+if not "%PY_CMD%"=="" goto :found_py
+
+py -3 --version >nul 2>&1
+if not errorlevel 1 set "PY_CMD=py -3"
+if not "%PY_CMD%"=="" goto :found_py
+
+python --version >nul 2>&1
+if not errorlevel 1 set "PY_CMD=python"
+if not "%PY_CMD%"=="" goto :found_py
+
+echo [ERROR] Python 3.11/3.12 not found. Run: winget install -e --id Python.Python.3.12
+if /I not "%PHOENIX_NO_PAUSE%"=="1" pause
+exit /b 1
+
+:found_py
+%PY_CMD% -c "import fastapi, uvicorn, sqlalchemy, openpyxl, ortools" >nul 2>&1
+if not errorlevel 1 goto :deps_ready
+
+echo [Init] Bootstrapping Python virtual environment and backend dependencies...
+if not exist "backend\.venv\Scripts\python.exe" %PY_CMD% -m venv backend\.venv
+if exist "backend\.venv\Scripts\python.exe" set "PY_CMD=backend\.venv\Scripts\python.exe"
+%PY_CMD% -m pip install --upgrade pip -q >nul 2>&1
+%PY_CMD% -m pip install -r backend/requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple --trusted-host pypi.tuna.tsinghua.edu.cn
+if errorlevel 1 %PY_CMD% -m pip install -r backend/requirements.txt
+
+:deps_ready
 
 powershell -NoProfile -Command "$pStr = '%PORT%'; $portNum = 0; if (-not [int]::TryParse($pStr, [ref]$portNum) -or $portNum -lt 1 -or $portNum -gt 65535) { Write-Host ('[ERROR] Invalid port: ' + $pStr); exit 1 }; $c = Get-NetTCPConnection -LocalPort $portNum -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { $p = Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue; Write-Host ('[ERROR] Port ' + $portNum + ' is already in use by PID=' + $c.OwningProcess + ' (' + $p.Name + '). Run stop.bat first.'); exit 1 }; exit 0"
 if errorlevel 1 (
@@ -32,7 +65,9 @@ powershell -NoProfile -Command "$ips = Get-NetIPAddress -AddressFamily IPv4 -Err
 echo.
 
 if not exist "frontend\dist\index.html" goto :build_frontend
-powershell -NoProfile -Command "$dist = (Get-Item 'frontend\dist\index.html').LastWriteTimeUtc; $newer = Get-ChildItem -Path 'frontend\src','frontend\index.html' -Recurse -File | Where-Object { $_.LastWriteTimeUtc -gt $dist } | Select-Object -First 1; if ($newer) { exit 1 }; exit 0"
+where npm >nul 2>&1
+if errorlevel 1 goto :frontend_ready
+powershell -NoProfile -Command "$dist = (Get-Item 'frontend\dist\index.html').LastWriteTimeUtc.AddSeconds(15); $newer = Get-ChildItem -Path 'frontend\src','frontend\index.html' -Recurse -File | Where-Object { $_.LastWriteTimeUtc -gt $dist } | Select-Object -First 1; if ($newer) { exit 1 }; exit 0"
 if not errorlevel 1 goto :frontend_ready
 
 :build_frontend
@@ -58,7 +93,7 @@ if /I "%PHOENIX_NO_BROWSER%"=="1" goto :run_uvicorn
 start "" /b powershell -NoProfile -Command "for ($i=0; $i -lt 120; $i++) { Start-Sleep -Milliseconds 500; try { $req = [System.Net.WebRequest]::Create('http://127.0.0.1:%PORT%/health'); $req.Proxy = $null; $req.Timeout = 1500; $resp = $req.GetResponse(); $code = [int]$resp.StatusCode; $sr = New-Object System.IO.StreamReader($resp.GetResponseStream()); $body = $sr.ReadToEnd(); $sr.Close(); $resp.Close(); $json = $body | ConvertFrom-Json; if ($code -eq 200 -and $json.status -eq 'ok') { Start-Process 'http://127.0.0.1:%PORT%'; break } } catch {} }; exit 0"
 
 :run_uvicorn
-py -3.12 -m uvicorn backend.main:app --host 0.0.0.0 --port %PORT%
+%PY_CMD% -m uvicorn backend.main:app --host 0.0.0.0 --port %PORT%
 set "EXIT_CODE=%ERRORLEVEL%"
 if not "%EXIT_CODE%"=="0" (
     echo [ERROR] Server exited with code %EXIT_CODE%.

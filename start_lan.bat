@@ -23,15 +23,40 @@ py -3.12 --version >nul 2>&1
 if not errorlevel 1 set "PY_CMD=py -3.12"
 if not "%PY_CMD%"=="" goto :found_py
 
+py -3.11 --version >nul 2>&1
+if not errorlevel 1 set "PY_CMD=py -3.11"
+if not "%PY_CMD%"=="" goto :found_py
+
+py -3 --version >nul 2>&1
+if not errorlevel 1 set "PY_CMD=py -3"
+if not "%PY_CMD%"=="" goto :found_py
+
 python --version >nul 2>&1
 if not errorlevel 1 set "PY_CMD=python"
 if not "%PY_CMD%"=="" goto :found_py
 
-echo [ERROR] 未检测到 Python 环境，请先安装 Python 3.12。
+echo [ERROR] 未检测到 Python 环境，请先安装 Python 3.12 [winget install -e --id Python.Python.3.12]。
 if /I not "%PHOENIX_NO_PAUSE%"=="1" pause
 exit /b 1
 
 :found_py
+%PY_CMD% -c "import fastapi, uvicorn, sqlalchemy, openpyxl, ortools" >nul 2>&1
+if not errorlevel 1 goto :deps_ready
+
+echo [初始化] 检测到新电脑首次部署，正在自动创建虚拟环境并安装后端依赖 [约 1-2 分钟]...
+if not exist "backend\.venv\Scripts\python.exe" %PY_CMD% -m venv backend\.venv
+if exist "backend\.venv\Scripts\python.exe" set "PY_CMD=backend\.venv\Scripts\python.exe"
+%PY_CMD% -m pip install --upgrade pip -q >nul 2>&1
+%PY_CMD% -m pip install -r backend/requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple --trusted-host pypi.tuna.tsinghua.edu.cn
+if errorlevel 1 %PY_CMD% -m pip install -r backend/requirements.txt
+%PY_CMD% -c "import fastapi, uvicorn, sqlalchemy, openpyxl, ortools" >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] Python 依赖自动安装失败，请检查网络或确认 Python 版本为 3.11 / 3.12。
+    if /I not "%PHOENIX_NO_PAUSE%"=="1" pause
+    exit /b 1
+)
+
+:deps_ready
 echo [环境] 使用 Python: %PY_CMD%
 
 powershell -NoProfile -Command "$pStr = '%PORT%'; $portNum = 0; if (-not [int]::TryParse($pStr, [ref]$portNum) -or $portNum -lt 1 -or $portNum -gt 65535) { Write-Host ('[ERROR] 端口号无效: ' + $pStr); exit 1 }; $c = Get-NetTCPConnection -LocalPort $portNum -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { $p = Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue; Write-Host ('[提示] 端口 ' + $portNum + ' 已被占用 (PID=' + $c.OwningProcess + ')，请先双击运行 stop.bat 再启动。'); exit 1 }; exit 0"
@@ -43,7 +68,9 @@ if errorlevel 1 (
 powershell -NoProfile -Command "$rule = Get-NetFirewallRule -DisplayName 'Phoenix Walmart O-Agent TCP %PORT%' -ErrorAction SilentlyContinue; if (-not $rule) { Write-Host '[防火墙提醒] 尚未检测到 Windows 防火墙 8098 放行规则！若内网同事打不开网页，请双击一次 open_lan_firewall.bat 放行端口。' -ForegroundColor Yellow }"
 
 if not exist "frontend\dist\index.html" goto :build_frontend
-powershell -NoProfile -Command "$dist = (Get-Item 'frontend\dist\index.html').LastWriteTimeUtc; $newer = Get-ChildItem -Path 'frontend\src','frontend\index.html' -Recurse -File | Where-Object { $_.LastWriteTimeUtc -gt $dist } | Select-Object -First 1; if ($newer) { exit 1 }; exit 0"
+where npm >nul 2>&1
+if errorlevel 1 goto :frontend_ready
+powershell -NoProfile -Command "$dist = (Get-Item 'frontend\dist\index.html').LastWriteTimeUtc.AddSeconds(15); $newer = Get-ChildItem -Path 'frontend\src','frontend\index.html' -Recurse -File | Where-Object { $_.LastWriteTimeUtc -gt $dist } | Select-Object -First 1; if ($newer) { exit 1 }; exit 0"
 if not errorlevel 1 goto :frontend_ready
 
 :build_frontend
