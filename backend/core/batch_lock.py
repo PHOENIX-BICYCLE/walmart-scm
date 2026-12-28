@@ -92,10 +92,10 @@ def transition(
     rules = {
         "plan": (["DRAFT"], "PLANNING", [OPS, MINI]),
         "submit": (["PLANNING"], "MINI_REVIEW", [OPS, MINI]),
-        "lock": (["MINI_REVIEW"], "LOCKED", [MINI]),
+        "lock": (["DRAFT", "PLANNING", "MINI_REVIEW"], "LOCKED", [OPS, MINI]),
         "request": (["LOCKED", "RELOCKED"], "CHANGE_REQUESTED", [OPS, *DOC]),
-        "unlock": (["CHANGE_REQUESTED"], "UNLOCKED", [MINI]),
-        "relock": (["UNLOCKED"], "RELOCKED", [MINI]),
+        "unlock": (["CHANGE_REQUESTED"], "UNLOCKED", [OPS, MINI]),
+        "relock": (["UNLOCKED"], "RELOCKED", [OPS, MINI]),
         "edit": (["DRAFT", "PLANNING", "UNLOCKED"], b.status, [OPS, MINI]),
         "feedback": (list(FROZEN), b.status, FACT),
     }

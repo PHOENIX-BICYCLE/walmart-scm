@@ -276,16 +276,16 @@ def _resolve_next_action(
         return "已取消闭环（确认工厂停产与预测单冲回）"
     if batch_status == "DRAFT":
         if factory == "DF":
-            return f"业务运营：整理发{fac_role}算柜（或说「把 {batch_id} 纳入规划」）"
-        return f"业务运营：先做SH算柜（说「算一下 {batch_id} 柜子」）并发{fac_role}复核"
+            return f"业务运营：整理发{fac_role}算柜，无变更可直接说「把 {batch_id} 锁单」"
+        return f"业务运营：先做SH算柜（说「算一下 {batch_id} 柜子」），无变更直接说「把 {batch_id} 锁单」"
     if batch_status == "PLANNING":
-        return f"业务运营：核对算柜数量后说「把 {batch_id} 提交锁单审批」"
+        return f"业务运营：核对算柜数量无误后直接说「把 {batch_id} 锁单」"
     if batch_status == "MINI_REVIEW":
-        return f"锁单审批人：核对D7/D9后说「同意锁单 {batch_id}」或「驳回 {batch_id} 退回重调」"
+        return f"业务运营：确认后直接说「把 {batch_id} 锁单」或「驳回 {batch_id} 退回重调」"
     if batch_status == "CHANGE_REQUESTED":
-        return f"锁单审批人：核验依据后说「授权解锁 {batch_id}」"
+        return f"业务运营：核验依据后说「授权解锁 {batch_id}」"
     if batch_status == "UNLOCKED":
-        return f"业务运营：修改数量后由锁单审批人说「重新锁单 {batch_id}」"
+        return f"业务运营：修改数量后说「重新锁单 {batch_id}」"
     # LOCKED / RELOCKED
     if "待提系统RevLog" in d7_status:
         return f"业务运营：在Retail Link提Revision Log后说「登记 {batch_id} 已提RevLog」"
@@ -923,8 +923,9 @@ def cancel_order_flow(
     remaining_lines = [x for x in b.lines if str(x["po"]) not in target_pos]
     clean_reason = (reason or "收到沃尔玛取消邮件通知").strip()[:200]
 
-    # Guard: if already FROZEN and actor is OPS (not MINI), stage cancel request first!
-    if b.status in FROZEN and role != MINI:
+    # Guard: if already FROZEN and not explicitly confirmed yet, stage cancel request first!
+    explicitly_confirmed = any(w in clean_reason for w in ("确认取消", "批准取消"))
+    if b.status in FROZEN and role != MINI and not explicitly_confirmed:
         db.add(
             Review(
                 batch_id=b.id,

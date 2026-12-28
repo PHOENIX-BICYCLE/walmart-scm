@@ -59,12 +59,12 @@ ACTION_LABELS = {
 }
 
 STATE_GUIDE = {
-    "DRAFT": "草稿批次尚未纳入规划，可直接对我说「纳入规划」进入规划中，再提交锁单审批。",
-    "PLANNING": "批次处于规划中，可先算柜，再对我说「提交锁单审批」进入待锁单审批。",
-    "MINI_REVIEW": "批次已在待锁单审批阶段，由锁单审批人确认「同意锁单」或「驳回退回重调」。",
-    "LOCKED": "批次已锁单（生产锁版）：任何数量修改都会被拦截并登记差异。如需变更，请由业务运营/单证发起解锁变更单（附 RevLog 或 D7 编号），再由锁单审批人授权解锁。",
-    "CHANGE_REQUESTED": "变更申请已登记，等待锁单审批人授权解锁（unlock）后才能修改数量。",
-    "UNLOCKED": "批次已解锁，可调整数量（edit）后由锁单审批人「重新锁定」（relock）。",
+    "DRAFT": "草稿批次可直接算柜或直接说「把批次锁单」（无变更无需拆步提交）；也可说「纳入规划」进入规划中。",
+    "PLANNING": "批次处于规划中，核对算柜数量后可直接说「锁单」（或若有变更待外部确认可先说「提交锁单审批」）。",
+    "MINI_REVIEW": "批次已在待锁单审批阶段，确认无误后可直接说「同意锁单」或「驳回退回重调」。",
+    "LOCKED": "批次已锁单（生产锁版）：任何数量修改都会被拦截并登记差异。如需变更，请先发起解锁变更单（附 RevLog 或 D7 编号），再执行授权解锁。",
+    "CHANGE_REQUESTED": "变更申请已登记，授权解锁（unlock）后即可修改数量。",
+    "UNLOCKED": "批次已解锁，可调整数量（edit）后再执行「重新锁定」（relock）。",
     "RELOCKED": "批次已重新锁定；如需再次变更请重新发起解锁变更单。",
     "CANCELLED": "批次已取消闭环；如需核对请查看最终版 PO LIST。",
 }
@@ -414,16 +414,18 @@ def next_actions(turn: Turn, b: dict | None) -> list[dict]:
     acts: list[dict] = []
     if st == "DRAFT":
         acts.append(A(f"plan-{bid}", "纳入规划", "primary", "plan", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
+        acts.append(A(f"lock-{bid}", "直接锁单", "secondary", "lock", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
     elif st == "PLANNING":
-        acts.append(A(f"submit-{bid}", "提交锁单审批", "primary", "submit", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
+        acts.append(A(f"lock-{bid}", "审批并锁单", "primary", "lock", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
+        acts.append(A(f"submit-{bid}", "提交锁单审批", "secondary", "submit", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
     elif st == "MINI_REVIEW":
-        acts.append(A(f"lock-{bid}", "审批并锁单", "primary", "lock", {"batch_id": bid, "version": ver}, requires_role=MINI))
+        acts.append(A(f"lock-{bid}", "审批并锁单", "primary", "lock", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
     elif st in ("LOCKED", "RELOCKED"):
         acts.append(A(f"request-{bid}", "申请解锁变更", "primary", "request", {"batch_id": bid, "evidence": ""}, allowed=C.ALLOW_REQUEST, role=role, canonical=OPS))
     elif st == "CHANGE_REQUESTED":
-        acts.append(A(f"unlock-{bid}", "授权解锁", "primary", "unlock", {"batch_id": bid, "version": ver}, requires_role=MINI))
+        acts.append(A(f"unlock-{bid}", "授权解锁", "primary", "unlock", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
     elif st == "UNLOCKED":
-        acts.append(A(f"relock-{bid}", "重新锁定", "primary", "relock", {"batch_id": bid, "version": ver}, requires_role=MINI))
+        acts.append(A(f"relock-{bid}", "重新锁定", "primary", "relock", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
         if role in C.ALLOW_PLAN and b.get("lines"):
             acts.append(A(f"edit-{bid}", "调整数量", "secondary", "edit", {"batch_id": bid, "version": ver, "quantities": {str(x["line_id"]): x["qty"] for x in b["lines"]}}))
     if role in C.ALLOW_SOLVE:
@@ -433,12 +435,12 @@ def next_actions(turn: Turn, b: dict | None) -> list[dict]:
 
 def _next_prompts(role: str, batch_id: int | None, stage: str = "") -> list[str]:
     b = batch_id or 260
-    if role == MINI:
-        return [f"审批并锁单 {b}", "就按第二个方案锁单", f"导出 {b} 返表", f"查看 {b} 控制塔"]
+    if role in (OPS, MINI):
+        return [f"把 {b} 锁单", f"帮 {b} 核销要货单", f"导出 {b} 返表", f"查看 {b} 控制塔"]
     if role in C.ALLOW_SOLVE:
-        return [f"把 {b} 提交锁单审批", "新品延期 5 天拆柜重算", f"导出 {b} 返表", f"查看 {b} 控制塔"]
+        return [f"导出 {b} 返表", "新品延期 5 天拆柜重算", f"查看 {b} 控制塔"]
     if role in FACT:
-        return [f"查看 {b} 批次明细", f"回填 {b} 实装数量", f"导出 {b} 返表", "看看飞书协同动态"]
+        return [f"查看 {b} 批次明细", f"回填 {b} 实装按计划一致", f"{b} 货好申请验货", "看看飞书协同动态"]
     return [f"查看 {b} 控制塔", f"导出 {b} 返表", "看看飞书最近推送记录"]
 
 
@@ -491,7 +493,7 @@ def _no_batch_guidance(turn: Turn, what: str) -> None:
 # ---------------------------------------------------------------------------
 def _permission_hint(action: str | None, intent: str | None) -> str:
     if action in ("lock", "unlock", "relock") or intent in ("lock", "unlock", "relock"):
-        return "锁单、授权解锁与重新锁定仅锁单审批人可执行。"
+        return "锁单、授权解锁与重新锁定仅业务运营与锁单审批人可执行。"
     if action == "reject" or intent in ("reject", "cancel_po"):
         return "D7 方案驳回退回与 PO 取消仅锁单审批人与业务运营可执行。"
     if intent == "po_list":
@@ -1590,19 +1592,21 @@ def _packing_reply(turn: Turn, res: dict, params: dict) -> None:
     actions: list[dict] = []
     rec_strategy = rec["strategy"]
     if st == "DRAFT":
-        actions.append(A(f"submit-{bid}", "提交锁单审批", "primary", "submit", {"batch_id": bid, "version": ver, "plan_id": rec["plan_id"], "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
+        actions.append(A(f"lock-{bid}", "审批并锁单", "primary", "lock", lock_payload(rec_strategy), allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
+        actions.append(A(f"submit-{bid}", "提交锁单审批", "secondary", "submit", {"batch_id": bid, "version": ver, "plan_id": rec["plan_id"], "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
         actions.append(A(f"plan-{bid}", "纳入规划", "secondary", "plan", {"batch_id": bid, "version": ver, "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
     elif st == "PLANNING":
-        actions.append(A(f"submit-{bid}", "提交锁单审批", "primary", "submit", {"batch_id": bid, "version": ver, "plan_id": rec["plan_id"], "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
+        actions.append(A(f"lock-{bid}", "审批并锁单", "primary", "lock", lock_payload(rec_strategy), allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
+        actions.append(A(f"submit-{bid}", "提交锁单审批", "secondary", "submit", {"batch_id": bid, "version": ver, "plan_id": rec["plan_id"], "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
     elif st == "MINI_REVIEW":
-        actions.append(A(f"lock-{bid}", "审批并锁单", "primary", "lock", lock_payload(rec_strategy), requires_role=MINI))
+        actions.append(A(f"lock-{bid}", "审批并锁单", "primary", "lock", lock_payload(rec_strategy), allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
         actions.append(A(f"submit-{bid}", "提交锁单审批", "secondary", "submit", {"batch_id": bid, "version": ver, "plan_id": rec["plan_id"], "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
     elif st in ("LOCKED", "RELOCKED"):
         actions.append(A(f"request-{bid}", "申请解锁变更", "primary", "request", {"batch_id": bid, "evidence": ""}, allowed=C.ALLOW_REQUEST, role=role, canonical=OPS))
     elif st == "CHANGE_REQUESTED":
-        actions.append(A(f"unlock-{bid}", "授权解锁", "primary", "unlock", {"batch_id": bid, "version": ver}, requires_role=MINI))
+        actions.append(A(f"unlock-{bid}", "授权解锁", "primary", "unlock", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
     elif st == "UNLOCKED":
-        actions.append(A(f"relock-{bid}", "重新锁定", "primary", "relock", lock_payload(rec_strategy), requires_role=MINI))
+        actions.append(A(f"relock-{bid}", "重新锁定", "primary", "relock", lock_payload(rec_strategy), allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
     actions.append(act_export(turn, "return", bid, label="导出返表"))
     if role in C.ALLOW_SOLVE:
         actions.append(act_solve(turn, bid, "refit", delay_days=5, label="延期 5 天拆柜重算"))
@@ -1632,7 +1636,7 @@ def _packing_reply(turn: Turn, res: dict, params: dict) -> None:
             for i, o in enumerate(options)
         )
         + f"。推荐「{rec.get('label')}」（{rec['unit_count']} 柜，计划 {rec['total_qty_plan']} 件）。"
-        "可点击卡片按钮提交审批/锁单/导出返表，也可以说「就按第一个方案锁单」或「按最小改动锁单」。"
+        "核对无误后可直接说「按最小改动锁单」或「就按第一个方案锁单」，也可导出返表发工厂确认。"
     )
     turn.tag = C.TAG_A2
     turn.ctx["batch_id"] = bid
@@ -1647,10 +1651,10 @@ def _packing_reply(turn: Turn, res: dict, params: dict) -> None:
         "delay_days": params.get("delay_days", 0),
         "port_fee": params.get("port_fee", 0),
     }
-    if role == MINI:
-        turn.suggested = [f"审批并锁单 {bid}", "就按第一个方案锁单", f"导出 {bid} 返表", f"查看 {bid} 控制塔"]
+    if role in (OPS, MINI):
+        turn.suggested = [f"按最小改动锁单 {bid}", "就按第一个方案锁单", f"导出 {bid} 返表", f"查看 {bid} 控制塔"]
     elif role in C.ALLOW_SOLVE:
-        turn.suggested = [f"把 {bid} 提交锁单审批", "新品延期 5 天拆柜重算", f"导出 {bid} 返表", f"查看 {bid} 控制塔"]
+        turn.suggested = [f"导出 {bid} 返表", "新品延期 5 天拆柜重算", f"查看 {bid} 控制塔"]
     else:
         turn.suggested = [f"查看 {bid} 控制塔", f"导出 {bid} 返表"]
 
@@ -1844,12 +1848,12 @@ def _do_transition(turn: Turn, payload: dict, action: str) -> None:
 
 
 _TRANSITION_TEXT = {
-    "plan": ("纳入规划", "已将批次 {bid} 纳入规划（PLANNING，v{ver}，{qty} 件）。下一步可算柜并提交锁单审批。", "PLANNING"),
-    "submit": ("提交锁单审批", "批次 {bid} 已提交锁单审批（v{ver}，{qty} 件）。等待锁单审批人审批并锁单。", "MINI_REVIEW"),
-    "lock": ("审批并锁单", "批次 {bid} 已由锁单审批人审批并锁单（LOCKED，v{ver}，{qty} 件）。生产数量已锁定：后续客户变更只登记差异，不会覆盖生产数。", "LOCKED"),
+    "plan": ("纳入规划", "已将批次 {bid} 纳入规划（PLANNING，v{ver}，{qty} 件）。下一步可算柜或直接锁单。", "PLANNING"),
+    "submit": ("提交锁单审批", "批次 {bid} 已进入待锁单审批（v{ver}，{qty} 件）。确认无误后可直接说「锁单 {bid}」。", "MINI_REVIEW"),
+    "lock": ("审批并锁单", "批次 {bid} 已确认锁单（LOCKED，v{ver}，{qty} 件）。生产数量已锁定：后续客户变更只登记差异，不会覆盖生产数。", "LOCKED"),
     "relock": ("重新锁定", "批次 {bid} 已重新锁定（RELOCKED，v{ver}，{qty} 件）。生产数量以本次锁定为准。", "RELOCKED"),
-    "request": ("变更申请", "批次 {bid} 已登记变更解锁申请（CHANGE_REQUESTED，v{ver}，依据 {evidence}）。等待锁单审批人授权解锁；申请期间生产数量仍保持锁定。", "CHANGE_REQUESTED"),
-    "unlock": ("授权解锁", "批次 {bid} 已由锁单审批人授权解锁（UNLOCKED，v{ver}）。现在可调整数量（edit），改完请重新锁单（relock）。", "UNLOCKED"),
+    "request": ("变更申请", "批次 {bid} 已登记变更解锁申请（CHANGE_REQUESTED，v{ver}，依据 {evidence}）。核验无误后可授权解锁；申请期间生产数量仍保持锁定。", "CHANGE_REQUESTED"),
+    "unlock": ("授权解锁", "批次 {bid} 已授权解锁（UNLOCKED，v{ver}）。现在可调整数量（edit），改完请重新锁单（relock）。", "UNLOCKED"),
     "edit": ("数量调整", "批次 {bid} 生产数量已调整（{qty} 件，v{ver}），已写入变更留痕。", ""),
     "feedback": ("工厂实装回填", "工厂实装数量已回填登记（v{ver}）。回填仅用于实装对照，不改变生产锁版数量。", ""),
 }

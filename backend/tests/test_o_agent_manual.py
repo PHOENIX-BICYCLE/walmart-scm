@@ -426,18 +426,14 @@ def test_clean_reset_and_7_role_unchanged_happy_path_end_to_end(client):
     assert batches[1]["factory"] == "YC" and batches[1]["category"] == "EBIKE" and batches[1]["qty"] == 243
     assert ok(client.get(CORE + "exceptions", headers={"X-Role": "ops_tang"})) == []
 
-    # Ops plans #1 (DF BIKE) & #2 (YC EBIKE with SH container calc), keeping original PO quantities unchanged
-    assert_reply_shape(chat(client, "ops_tang", "把 1 纳入规划"), "ops_tang")
+    # Ops plans/calculates & directly locks #1 (DF BIKE) & #2 (YC EBIKE) without switching roles!
     assert_reply_shape(chat(client, "ops_tang", "导出 1 返表"), "ops_tang")
-    assert_reply_shape(chat(client, "ops_tang", "把 1 提交锁单审批"), "ops_tang")
-
-    assert_reply_shape(chat(client, "ops_tang", "把 2 纳入规划"), "ops_tang")
     assert_reply_shape(chat(client, "ops_tang", "帮我算一下 2 的柜子"), "ops_tang")
-    assert_reply_shape(chat(client, "ops_tang", "把 2 提交锁单审批"), "ops_tang")
 
-    # Step 2 (锁单审批人): Lock #1 and #2 at exact original PO quantities (no D7 / RevLog needed!)
-    assert_reply_shape(chat(client, "approver_mini", "把 1 锁单"), "approver_mini")
-    assert_reply_shape(chat(client, "approver_mini", "按最小改动锁单 2"), "approver_mini")
+    # Step 2 (业务运营直接锁单，无需切换锁单审批人，且无需多余的提交审批步骤):
+    assert chat(client, "doc_he", "把 2 锁单")["cards"][0]["card_type"] == "error"
+    assert_reply_shape(chat(client, "ops_tang", "把 1 锁单"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "按最小改动锁单 2"), "ops_tang")
     assert core_batch(client, 1)["status"] == "LOCKED" and core_batch(client, 1)["qty"] == 317
     assert core_batch(client, 2)["status"] == "LOCKED" and core_batch(client, 2)["qty"] == 243
 

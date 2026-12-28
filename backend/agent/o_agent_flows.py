@@ -587,8 +587,8 @@ def handle_cancel_po(turn, ent: dict, text: str, no_batch_fn) -> None:
     pos_txt = "、".join(res["cancelled_pos"])
     if res["staged_only"]:
         summary_txt = (
-            f"批次 #{target_bid}（PO {pos_txt}）当前处于**已锁单**状态：为防止误停产，O-Agent 已先登记「取消待审批预警」并提醒先通知工厂暂停排产准备；"
-            f"请**锁单审批人**确认邮件后直接说「确认取消批次 {target_bid}」完成正式取消与预测单冲回。"
+            f"批次 #{target_bid}（PO {pos_txt}）当前处于**已锁单**状态：为防止误停产，O-Agent 已先登记「取消待确认预警」并提醒先通知工厂暂停排产准备；"
+            f"核认取消邮件无误后，请**业务运营**（或锁单审批人）直接说「确认取消批次 {target_bid}」完成正式取消与预测单冲回。"
         )
         badge_state = "已锁单·待审批人确认取消"
     else:
