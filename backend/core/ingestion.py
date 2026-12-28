@@ -205,7 +205,14 @@ def ingest(db, role, content, filename):
     )
     code = "LL-" + uuid4().hex[:12]
     snap = ingest_parsed_rows(
-        db, parsed, code, code, filename, baseline_code=prev.code, actor_role=role
+        db,
+        parsed,
+        code,
+        code,
+        filename,
+        is_baseline=prev is None,
+        baseline_code=prev.code if prev else "",
+        actor_role=role,
     )
     group(db, snap)
     rev = {
@@ -223,66 +230,69 @@ def ingest(db, role, content, filename):
             for x in db.query(PoLine).filter_by(snapshot_id=s.id)
         }
 
-    old, new = facts(prev), facts(snap)
-    frozen = {}
-    for b in db.query(Batch).filter(Batch.status.in_(FROZEN)):
-        if not b.key.startswith(market + ":"):
-            continue
-        for x in b.lines:
-            ln = db.get(PoLine, x["line_id"])
-            frozen[x["po"], x["sku"], ln.po_line_nbr] = (
-                b,
-                dict(
-                    qty=x["qty"],
-                    ship_date=str(ln.ship_date_latest),
-                    delivery_date=str(ln.instore_date_latest),
-                ),
-            )
     diff = []
     conflicts = set()
-    for key in sorted(old.keys() | new.keys() | frozen.keys()):
-        b, locked = frozen.get(key, (None, {}))
-        for field in ("qty", "ship_date", "delivery_date"):
-            was = old.get(key, {}).get(field)
-            now = new.get(key, {}).get(field)
-            revision = rev.get((*key[:2], field), {})
-            truth = revision.get("value")
-            blocked = b is not None and (locked[field] != now or was != now)
-            if not blocked and was == now and truth is None:
+    if prev is not None:
+        old, new = facts(prev), facts(snap)
+        frozen = {}
+        for b in db.query(Batch).filter(Batch.status.in_(FROZEN)):
+            if not b.key.startswith(market + ":"):
                 continue
-            grade = "C"
-            if truth is not None:
-                if truth == now:
-                    grade = "A"
-                elif now is not None and (
-                    str(now) in revision.get("historical_values", []) or was == now
-                ):
-                    grade = "B"
-            item = dict(
-                po=key[0],
-                sku=key[1],
-                line=key[2],
-                field=field,
-                old=was,
-                new=now,
-                confirmed=truth,
-                confidence=grade,
-                blocked=blocked,
-                snapshot_id=snap.id,
+            for x in b.lines:
+                ln = db.get(PoLine, x["line_id"])
+                if not ln:
+                    continue
+                frozen[x["po"], x["sku"], ln.po_line_nbr] = (
+                    b,
+                    dict(
+                        qty=x["qty"],
+                        ship_date=str(ln.ship_date_latest),
+                        delivery_date=str(ln.instore_date_latest),
+                    ),
+                )
+        for key in sorted(old.keys() | new.keys() | frozen.keys()):
+            b, locked = frozen.get(key, (None, {}))
+            for field in ("qty", "ship_date", "delivery_date"):
+                was = old.get(key, {}).get(field)
+                now = new.get(key, {}).get(field)
+                revision = rev.get((*key[:2], field), {})
+                truth = revision.get("value")
+                blocked = b is not None and (locked[field] != now or was != now)
+                if not blocked and was == now and truth is None:
+                    continue
+                grade = "C"
+                if truth is not None:
+                    if truth == now:
+                        grade = "A"
+                    elif now is not None and (
+                        str(now) in revision.get("historical_values", []) or was == now
+                    ):
+                        grade = "B"
+                item = dict(
+                    po=key[0],
+                    sku=key[1],
+                    line=key[2],
+                    field=field,
+                    old=was,
+                    new=now,
+                    confirmed=truth,
+                    confidence=grade,
+                    blocked=blocked,
+                    snapshot_id=snap.id,
+                )
+                diff.append(item)
+                if blocked or grade == "C":
+                    db.add(Review(batch_id=b.id if b else None, data=item))
+                if blocked:
+                    conflicts.add(b.id)
+        # A confirmed or lagging observation must not also surface as a silent alert.
+        silent = {(x["po"], x["sku"], x["field"]) for x in diff if x["confidence"] == "C"}
+        for e in db.query(PoException).filter_by(snapshot_id=snap.id):
+            field = {"SHIP_DATE_JUMP": "ship_date", "QTY_SILENT_CHANGE": "qty"}.get(
+                e.rule_code
             )
-            diff.append(item)
-            if blocked or grade == "C":
-                db.add(Review(batch_id=b.id if b else None, data=item))
-            if blocked:
-                conflicts.add(b.id)
-    # A confirmed or lagging observation must not also surface as a silent alert.
-    silent = {(x["po"], x["sku"], x["field"]) for x in diff if x["confidence"] == "C"}
-    for e in db.query(PoException).filter_by(snapshot_id=snap.id):
-        field = {"SHIP_DATE_JUMP": "ship_date", "QTY_SILENT_CHANGE": "qty"}.get(
-            e.rule_code
-        )
-        if (e.po_nbr, e.item_number, field) in rev.keys() - silent:
-            db.delete(e)
+            if (e.po_nbr, e.item_number, field) in rev.keys() - silent:
+                db.delete(e)
     db.flush()
     result = dict(
         kind="line_level",

@@ -132,6 +132,10 @@ def report(db, role, kind, batch_id=None, fmt="xlsx"):
         from .po_list import export_exceptions_bytes
 
         return export_exceptions_bytes(db, role, snapshot_id=batch_id, fmt=fmt)
+    elif kind == "sample_orders":
+        from .po_list import export_clean_sample_line_level_bytes
+
+        return export_clean_sample_line_level_bytes(db, role, fmt=fmt)
     else:
         raise HTTPException(404)
 

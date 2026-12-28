@@ -138,12 +138,24 @@ def transition(
     packing = None
     if plan_id is not None:
         plan = db.get(Plan, plan_id)
+        cur_sig = [[int(x["line_id"]), int(x["qty"])] for x in before]
+        intervening_mut = (
+            plan is not None
+            and any(
+                (p.data or {}).get("action") in ("edit", "lock", "relock", "unlock", "cancel_po")
+                for p in db.query(Plan).filter(Plan.batch_id == b.id, Plan.id > plan.id)
+            )
+        )
+        version_ok = plan is not None and (
+            plan.data.get("version") == b.version
+            or (plan.data.get("lines_sig") == cur_sig and not intervening_mut)
+        )
         if (
             action not in ("lock", "relock")
             or not plan
             or "solution" not in plan.data
             or plan.batch_id != b.id
-            or plan.data.get("version") != b.version
+            or not version_ok
         ):
             raise HTTPException(409, "排柜方案已失效")
         packing = plan.data["solution"]

@@ -161,6 +161,9 @@ def _export_payload(kind: str, batch_id: int | None, fmt: str = "xlsx") -> dict:
             f"batch_id={batch_id}&fmt={fmt}" if batch_id else f"fmt={fmt}"
         )
         filename = f"EXCEPTION_TRIAGE_LIST_{batch_id or 'LATEST'}.{'csv' if fmt == 'csv' else 'xlsx'}"
+    elif kind == "sample_orders":
+        url = f"/api/core/export/sample_orders?fmt={fmt}"
+        filename = f"正常无变更试跑订单_LineLevel_双品类无异常.{'csv' if fmt == 'csv' else 'xlsx'}"
     else:
         url = "/api/core/export/customs?" + (
             f"batch_id={batch_id}&fmt={fmt}" if batch_id else f"fmt={fmt}"
@@ -779,12 +782,20 @@ def run_briefing(turn: Turn) -> None:
             f"{health_txt}待拍板事项 {len(risks)} 件" + (f"：{risk_summary}" if risk_summary else "") + f"；待锁单审批批次 {len(review)} 个，锁版中 {len(frozen)} 个。"
         )
         if role == OPS:
-            summary += "建议先做 Revision Log 双源比对与订单异常扫描，再为待审批批次算柜并提交锁单审批。"
+            if not batches:
+                summary += "当前测试订单已清空（基础主数据、港口规则、预测单底账与产地证台账已就绪）：请直接拖入沃尔玛 Line Level 订单表开始收单，或点击下方下载标准无异常试跑样表。"
+            else:
+                summary += "建议先做 Revision Log 双源比对与订单异常扫描，再为待审批批次算柜并提交锁单审批。"
         elif role == MINI:
             summary += "请优先拍板下方风险，并对待锁单审批批次执行审批并锁单。"
         else:
             summary += "管理层只读全局与机密摘要，可记录风险拍板，不直接修改生产明细。"
 
+    briefing_actions = (
+        [OA.sample_orders_download_action(role)]
+        if (not batches and role in (OPS, MINI))
+        else []
+    )
     briefing_card = C.card(
         "briefing",
         "今日晨报 · 待拍板事项",
@@ -805,7 +816,7 @@ def run_briefing(turn: Turn) -> None:
                 for i, r in enumerate(risks)
             ],
         ),
-        actions=[],
+        actions=briefing_actions,
     )
     turn.cards.append(briefing_card)
     for i, r in enumerate(risks):
@@ -1740,10 +1751,19 @@ def _do_lock(turn: Turn, payload: dict, action: str = "lock") -> None:
             opt = str(option_id)
             if opt not in STRATEGIES:
                 raise HTTPException(422, "未知排柜策略")
-            for p in db.query(Plan).filter_by(batch_id=batch_id).order_by(Plan.id.desc()).limit(60):
+            cur_sig = [[int(x["line_id"]), int(x["qty"])] for x in b.lines]
+            recent = db.query(Plan).filter_by(batch_id=batch_id).order_by(Plan.id.desc()).limit(60).all()
+            seen_mut = False
+            for p in recent:
                 d = p.data or {}
+                if d.get("action") in ("edit", "lock", "relock", "unlock", "cancel_po"):
+                    seen_mut = True
                 sol = d.get("solution")
-                if sol and d.get("version") == b.version and sol.get("strategy") == opt:
+                if (
+                    sol
+                    and sol.get("strategy") == opt
+                    and (d.get("version") == b.version or (d.get("lines_sig") == cur_sig and not seen_mut))
+                ):
                     chosen = p.id
                     break
             if chosen is None:
@@ -2779,8 +2799,8 @@ def _h_batch(turn: Turn, ent: dict) -> None:
 def _do_export(turn: Turn, payload: dict) -> None:
     role = turn.role
     kind = payload.get("kind") or payload.get("export_kind") or "return"
-    if kind not in ("d7", "customs", "return", "po_list", "exceptions"):
-        raise HTTPException(422, "未知导出类型，仅支持 d7 / customs / return / po_list / exceptions")
+    if kind not in ("d7", "customs", "return", "po_list", "exceptions", "sample_orders"):
+        raise HTTPException(422, "未知导出类型，仅支持 d7 / customs / return / po_list / exceptions / sample_orders")
     fmt = payload.get("fmt") or "xlsx"
     if fmt not in ("xlsx", "csv"):
         raise HTTPException(422, "导出格式仅支持 xlsx / csv")
@@ -2823,6 +2843,11 @@ def _do_export(turn: Turn, payload: dict) -> None:
         summary = f"异常分流与买手报错单（{fmt.upper()}，{size_kb} KB）已按最新快照生成，含异常分类、手册处置建议与可直接复制发给沃尔玛买手的英文报错说明。"
         badges = ["异常报错单", fmt.upper(), "含买手英文话术"]
         btn = "下载异常分流与买手报错单"
+    elif kind == "sample_orders":
+        title = "正常无变更试跑订单样表（Line Level）已生成"
+        summary = f"已从真实车型主数据提取双品类零异常试跑订单（1 单丹凤自行车 PO 0112832593 共 317 台=1×40HQ + 1 单悦驰锂电 PO 0110672516 共 243 台=1×40HQ，{size_kb} KB），下载后直接拖回对话框即可开始全角色正常流程。"
+        badges = ["试跑样表", "双品类零异常", "原单整柜不改数"]
+        btn = "下载《正常无变更试跑订单 Line Level (.xlsx)》"
     else:
         scope = f"批次 {batch_id}" if batch_id else "全部可见批次"
         title = f"报关清单已生成 · {scope}"
@@ -2845,6 +2870,7 @@ def _do_export(turn: Turn, payload: dict) -> None:
         "customs": "报关清单",
         "po_list": "最终版 PO LIST",
         "exceptions": "异常分流与买手报错单",
+        "sample_orders": "正常流程试跑订单样表",
     }
     card = C.card(
         "receipt",
@@ -2859,9 +2885,9 @@ def _do_export(turn: Turn, payload: dict) -> None:
     turn.drawer = C.detail_drawer(title, detail_tbl)
     turn.assistant = summary
     turn.tag = C.TAG_A2
-    if batch_id and kind != "exceptions":
+    if batch_id and kind not in ("exceptions", "sample_orders"):
         turn.ctx["batch_id"] = batch_id
-    turn.suggested = _next_prompts(role, batch_id) if (batch_id and kind != "exceptions") else C.suggested_for(role)[:4]
+    turn.suggested = _next_prompts(role, batch_id) if (batch_id and kind not in ("exceptions", "sample_orders")) else C.suggested_for(role)[:4]
 
 
 def _h_export(turn: Turn, ent: dict, forced_kind: str | None) -> None:
@@ -2869,6 +2895,9 @@ def _h_export(turn: Turn, ent: dict, forced_kind: str | None) -> None:
     kind = forced_kind or NL.extract_export_kind(text)
     if kind == "po_list":
         OA.handle_po_list(turn, ent, text)
+        return
+    if kind == "sample_orders":
+        _do_export(turn, {"kind": "sample_orders", "batch_id": None, "fmt": "xlsx"})
         return
     if kind == "exceptions":
         _do_export(turn, {"kind": "exceptions", "batch_id": _int_or_none(turn.ctx.get("last_snapshot_id")), "fmt": "xlsx"})
@@ -2956,7 +2985,7 @@ def _resolve_quantities(turn: Turn, batch_id: int, ent: dict, text: str, *, inte
         return q
     sku_q = ent.get("sku_quantities") or {}
     wants_all_plan = intent == "feedback" and any(
-        w in text for w in ("全部按", "按原数", "按计划", "完全一致", "原数量", "无差异")
+        w in text for w in ("全部按", "按原数", "按计划", "完全一致", "原数量", "无差异", "按原单", "原单一致", "不变", "无变动")
     )
     if not sku_q and not wants_all_plan:
         return {}
@@ -3049,6 +3078,8 @@ def _llm_polish(turn: Turn, cfg: dict, intent: str) -> None:
 def _dispatch_chat(turn: Turn, intent: str, ent: dict, text: str) -> None:
     if intent == "briefing":
         run_briefing(turn)
+    elif intent == "reset_test_data":
+        OA.handle_reset_test_data(turn)
     elif intent == "sla_warnings":
         OA.handle_sla_warnings(turn, ent)
     elif intent == "po_list":

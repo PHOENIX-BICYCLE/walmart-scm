@@ -24,6 +24,7 @@ INTENTS = (
     "revlog_stage",
     "exceptions",
     "resolve_exc",
+    "reset_test_data",
     "solve",
     "lock",
     "reject",
@@ -81,6 +82,9 @@ STRATEGY_WORDS = (
     ("均衡推荐", "balanced"),
     ("最小改动", "minimal_change"),
     ("最小变更", "minimal_change"),
+    ("不变更", "minimal_change"),
+    ("零改动", "minimal_change"),
+    ("原单数量", "minimal_change"),
     ("存量全清", "clear_backlog"),
     ("清存量", "clear_backlog"),
     ("全清", "clear_backlog"),
@@ -141,7 +145,7 @@ def extract_batches(text: str, all_ids: set[int]) -> tuple[list[int], list[int]]
         r"(?<![\dA-Za-z.])(\d{1,4})\s*号?\s*(?:批次|批(?!发|量|次))",
         r"(?:锁单|锁定|解锁|批准|驳回|不同意|退回|取消|预约|诊断|登记|回填|核销|算一下|算下|帮我算|算柜|排柜|重算|导出|生成|查看|看看|提交|验货|控制塔|节点|柜子|核销单|补录|虚拟|要货单)\s*(?:一下|批次)?\s*[#:]?\s*(\d{1,4})(?![\d.])",
         r"(?:审批|送审|审核)\s*(?:mini|锁单)?\s*[#:]?\s*(\d{1,4})(?![\d.])",
-        r"(?:把|将|给)\s*[#]?\s*(\d{1,4})(?![\d.])",
+        r"(?:把|将|给|帮)\s*[#]?\s*(\d{1,4})(?![\d.])",
     ]
     for p in explicit_patterns:
         for m in re.finditer(p, masked):
@@ -150,7 +154,7 @@ def extract_batches(text: str, all_ids: set[int]) -> tuple[list[int], list[int]]
                     add(g, True)
 
     soft_patterns = [
-        r"(?i)(?<![\dA-Za-z.])(\d{1,4})\s*(?:的)?\s*(?:悦驰|丹凤|柜子|柜|排柜|装箱|方案|验货|货好|水单|缺料|延期|回填|实装|控制塔|节点|修订表|核销|锁|解锁|提交|审批|送审|退回|驳回|取消|revision|revlog|bv|d7|d9|船期|替代|全部|按原数)",
+        r"(?i)(?<![\dA-Za-z.])(\d{1,4})\s*(?:的)?\s*(?:悦驰|丹凤|柜子|柜|排柜|装箱|方案|验货|货好|水单|缺料|延期|回填|实装|控制塔|节点|修订表|核销|锁|解锁|提交|审批|送审|退回|驳回|取消|revision|revlog|bv|d7|d9|船期|替代|全部|按原数|按计划|按原单)",
         r"(?<![\dA-Za-z.])(\d{1,4})\s*[/、,和与]\s*(\d{1,4})(?![\d.])",
         r"(?<![\dA-Za-z.])(\d{1,4})\s*(?:现在|目前|接下来|已经|当前|怎么样|状态|进度|已提|水单|已查|已付|已发|已收|已回|全部)",
         r"(?:^|[\s，,、：:])(\d{1,4})\s*$",
@@ -361,6 +365,8 @@ def extract_export_kind(text: str) -> str:
     low = text.lower()
     if "po list" in low or "polist" in low or "po_list" in low or "最终版" in text:
         return "po_list"
+    if "试跑" in text or "样表" in text or "测试样单" in text:
+        return "sample_orders"
     if "异常" in text or "报错单" in text:
         return "exceptions"
     if "d7" in low or "修订表" in text:
@@ -389,7 +395,13 @@ def classify_intent(text: str, ent: dict) -> str:
     def has(*ws):
         return _has(low, *ws)
 
-    # ---- 0. Final PO LIST & Feishu Kanban integration -------------------
+    # ---- 0. Admin clean reset (clear transactional test data, keep master data) --
+    if has("清空测试数据", "清除测试数据", "重置测试数据", "清理测试数据", "清空订单数据", "清空订单测试数据") or (
+        has("清空", "清除", "重置") and has("测试数据", "测试订单", "演示数据")
+    ):
+        return "reset_test_data"
+
+    # ---- 0b. Final PO LIST & Feishu Kanban integration ------------------
     if not has("核销", "重核", "拆柜") and (
         has("po list", "polist", "po_list", "最终版po", "最终po", "对接飞书", "飞书看板", "同步飞书", "推到飞书")
         or (has("最终版", "总表") and has("po", "订单", "飞书"))

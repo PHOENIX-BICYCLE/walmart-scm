@@ -208,19 +208,30 @@ def download(content, kind, fmt="xlsx"):
 def export(
     db: DB,
     actor: Role,
-    kind: Literal["return", "customs", "d7", "po_list", "exceptions"],
+    kind: Literal["return", "customs", "d7", "po_list", "exceptions", "sample_orders"],
     batch_id: int | None = None,
     fmt: Literal["xlsx", "csv"] = "xlsx",
 ):
     if (
-        kind not in ("customs", "po_list", "exceptions")
+        kind not in ("customs", "po_list", "exceptions", "sample_orders")
         and not batch_id
         or kind == "d7"
         and fmt != "xlsx"
     ):
         raise HTTPException(422, "请检查批次与格式")
-    fname = {"po_list": "FINAL_PO_LIST", "exceptions": "EXCEPTION_TRIAGE_LIST"}.get(kind, kind)
+    fname = {
+        "po_list": "FINAL_PO_LIST",
+        "exceptions": "EXCEPTION_TRIAGE_LIST",
+        "sample_orders": "NORMAL_FLOW_LINE_LEVEL_SAMPLE",
+    }.get(kind, kind)
     return download(exp.report(db, actor, kind, batch_id, fmt), fname, fmt)
+
+
+@router.post("/admin/reset-test-data")
+def admin_reset_test_data(db: DB, actor: Role):
+    from . import po_list as pl
+
+    return pl.reset_transactional_test_data(db, actor)
 
 
 @router.get("/feishu/po-list")

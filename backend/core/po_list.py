@@ -146,10 +146,16 @@ def _batch_aux_maps(db):
             events_by_batch[ev.batch_id].append(ev.data or {})
 
     bill_status_by_batch: dict[int, str] = {}
+    bv_bill_seen: set[int] = set()
     for bl in db.query(Bill).order_by(Bill.id):
         if bl.batch_id is not None:
-            st = (bl.data or {}).get("status") or "DRAFT"
-            bill_status_by_batch[bl.batch_id] = st
+            bdata = bl.data or {}
+            st = bdata.get("status") or "DRAFT"
+            if bdata.get("recipient") == "BV":
+                bill_status_by_batch[bl.batch_id] = st
+                bv_bill_seen.add(bl.batch_id)
+            elif bl.batch_id not in bv_bill_seen:
+                bill_status_by_batch[bl.batch_id] = st
 
     alloc_by_key: dict[tuple[int, str, str], list[str]] = defaultdict(list)
     alloc_batches: set[int] = set()
@@ -856,7 +862,8 @@ def advance_inspection_payment(db, role: str, batch_id: int, step: str, note: st
     close_dt = (ship_dt + dt.timedelta(days=7)).isoformat() if ship_dt else "—"
     cargo_deadline = (ship_dt - dt.timedelta(days=7)).isoformat() if ship_dt else "—"
 
-    bill = db.query(Bill).filter_by(batch_id=b.id).order_by(Bill.id.desc()).first()
+    bills_for_batch = db.query(Bill).filter_by(batch_id=b.id).order_by(Bill.id.desc()).all()
+    bill = next((x for x in bills_for_batch if (x.data or {}).get("recipient") == "BV"), None)
     if bill_target:
         if bill is None:
             bill = Bill(
@@ -866,7 +873,7 @@ def advance_inspection_payment(db, role: str, batch_id: int, step: str, note: st
             db.add(bill)
             db.flush()
         else:
-            bill.data = {**(bill.data or {}), "status": bill_target, "note": note[:160]}
+            bill.data = {**(bill.data or {}), "recipient": "BV", "status": bill_target, "note": note[:160]}
     cur_bill_st = (bill.data or {}).get("status", "NONE") if bill else "NONE"
     event = emit(
         db,
@@ -1403,3 +1410,212 @@ def triage_and_resolve_exceptions(
         "ready_batch_count": len(ready_batches),
         "sample_ready_batches": ready_batches[:6],
     }
+
+
+def reset_transactional_test_data(
+    db, role: str, *, keep_session_id: str | None = None
+) -> dict:
+    """Clear all transactional/order test data while preserving all foundational master & reference data."""
+    require(role, OPS, MINI, BOSS)
+    from .models import (
+        AiGatewayLog,
+        AuditLog,
+        ContainerAllocItem,
+        ContainerPlan,
+        ContainerPlanVersion,
+        ContainerUnit,
+        DemandOrderLine,
+        DemandWriteoff,
+        FactoryReturnLine,
+        OrderSnapshot,
+        PoSnapshotDiff,
+        PortPairRule,
+        PortWarehouse,
+        RcepCooEntry,
+        RevisionBatch,
+        RevisionItem,
+        Risk,
+        RuleConfig,
+        SkuItemMapping,
+        SlaAlertState,
+        TubeShipment,
+        Virtual,
+    )
+
+    cleared = {
+        "snapshots": db.query(OrderSnapshot).count(),
+        "po_lines": db.query(PoLine).count(),
+        "batches": db.query(Batch).count(),
+        "exceptions": db.query(PoException).count(),
+        "events": db.query(Event).count(),
+    }
+
+    # 1. Delete transactional / order / test workflow tables in FK-safe child->parent order
+    for model in (
+        ContainerAllocItem,
+        ContainerUnit,
+        ContainerPlanVersion,
+        ContainerPlan,
+        FactoryReturnLine,
+        RevisionItem,
+        RevisionBatch,
+        DemandWriteoff,
+        Allocation,
+        Bill,
+        Inspection,
+        Event,
+        Review,
+        Revision,
+        Risk,
+        Virtual,
+        Plan,
+        Batch,
+        PoException,
+        PoSnapshotDiff,
+        PoLine,
+        OrderSnapshot,
+        SlaAlertState,
+        AiGatewayLog,
+        AuditLog,
+    ):
+        db.query(model).delete(synchronize_session=False)
+
+    # 2. Clear test chat attachments & old test sessions while keeping current live session if any
+    try:
+        from backend.agent.models import AgentAttachment, AgentMessage, AgentSession
+
+        db.query(AgentAttachment).delete(synchronize_session=False)
+        if keep_session_id:
+            db.query(AgentMessage).filter(
+                AgentMessage.session_id != keep_session_id
+            ).delete(synchronize_session=False)
+            db.query(AgentSession).filter(
+                AgentSession.session_id != keep_session_id
+            ).delete(synchronize_session=False)
+            cur_sess = (
+                db.query(AgentSession)
+                .filter(AgentSession.session_id == keep_session_id)
+                .first()
+            )
+            if cur_sess is not None:
+                cur_sess.context = {}
+        else:
+            db.query(AgentMessage).delete(synchronize_session=False)
+            db.query(AgentSession).delete(synchronize_session=False)
+    except ImportError:
+        pass
+
+    # 3. Restore DemandOrderLine foundational forecast ledger remaining quota (undo simulated test write-offs)
+    for d in db.query(DemandOrderLine):
+        d.qty_written_off_sim = 0
+        d.qty_remaining = max(0, int(d.qty_ordered or 0) - int(d.qty_written_off_init or 0))
+
+    db.commit()
+
+    preserved = {
+        "skus": db.query(SkuMaster).count(),
+        "item_mappings": db.query(SkuItemMapping).count(),
+        "ports": db.query(PortWarehouse).count(),
+        "port_pair_rules": db.query(PortPairRule).count(),
+        "rules": db.query(RuleConfig).count(),
+        "demand_ledger_lines": db.query(DemandOrderLine).count(),
+        "rcep_coo_entries": db.query(RcepCooEntry).count(),
+        "tube_shipments": db.query(TubeShipment).count(),
+    }
+    return {"cleared": cleared, "preserved": preserved}
+
+
+def export_clean_sample_line_level_bytes(
+    db, role: str, fmt: str = "xlsx"
+) -> bytes:
+    """Generate a zero-exception, exact-40HQ-fit Walmart Line Level workbook (1 DF BIKE PO + 1 YC EBIKE PO)
+    drawn from Phoenix's real SkuMaster so teams can walk through the normal unchanged-order flow from a clean slate.
+    """
+    require(role, OPS, MINI, BOSS)
+    headers = [
+        "Department Number",
+        "PO Nbr",
+        "PO Create Date (MM/DD/YYYY)",
+        "PO Type",
+        "Lead Time",
+        "PO Line Number",
+        "Item Number",
+        "Vendor Stock #",
+        "Product Description",
+        "Supplier Name",
+        "Buyer Name",
+        "PO Item Quantity",
+        "Season",
+        "Factory",
+        "Destination Port",
+        "Origin Country",
+        "Destination Country",
+        "Original Vendor Ship Date (MM/DD/YYYY)",
+        "Vendor Ship Date (MM/DD/YYYY)",
+        "In Store Date (Original) (MM/DD/YYYY)",
+        "In Store Date (MM/DD/YYYY)",
+    ]
+    specs = [
+        # Batch #1: Danfeng BIKE (PO 0112832593, 317 pcs, 68.06 CBM = 1x40HQ 97.9% fill, 0 exceptions)
+        ("7", "0112832593", "12/28/2026", "40", 60, "1", "677770287", "23HY7003PHL", "700C OZT GRAVEL FLAT BAR LG", 50, "SPRING 2025", "DANFENG", "ELWOOD STORAGE", "ID", "US", "03/15/2027", "04/22/2027"),
+        ("7", "0112832593", "12/28/2026", "40", 60, "2", "677770290", "23HY7001PH", "700C OZARK TRIAL FLAT BAR GRAVEL BIKE", 183, "SPRING 2025", "DANFENG", "ELWOOD STORAGE", "ID", "US", "03/15/2027", "04/22/2027"),
+        ("7", "0112832593", "12/28/2026", "40", 60, "3", "677791082", "22AMG7002WD", "700C OZT GRAVEL MD", 84, "SPRING 2025", "DANFENG", "ELWOOD STORAGE", "ID", "US", "03/15/2027", "04/22/2027"),
+        # Batch #2: Yuechi EBIKE (PO 0110672516, 243 pcs, 68.90 CBM = 1x40HQ 99.1% fill, 0 exceptions)
+        ("7", "0110672516", "12/28/2026", "40", 60, "1", "677619099", "23CF2001YD", "20IN CC FOLDING E-BIKE", 84, "SPRING 2025", "YUECHI", "STATESBORO-STORAGE", "ID", "US", "03/15/2027", "05/15/2027"),
+        ("7", "0110672516", "12/28/2026", "40", 60, "2", "677619100", "22CB2702YD", "27.5M CC E-STEP THRU", 100, "SPRING 2025", "YUECHI", "STATESBORO-STORAGE", "ID", "US", "03/15/2027", "05/15/2027"),
+        ("7", "0110672516", "12/28/2026", "40", 60, "3", "677619101", "22MB2702YD", "27.5M CC E-COMMUTER", 59, "SPRING 2025", "YUECHI", "STATESBORO-STORAGE", "ID", "US", "03/15/2027", "05/15/2027"),
+    ]
+    rows = []
+    for dept, po, cdt, ptype, lt, lno, item, vs, desc, qty, season, fac, port, coo, dcountry, sdt, isdt in specs:
+        sm = db.query(SkuMaster).filter_by(primary_item_number=item).first()
+        rows.append(
+            [
+                dept,
+                po,
+                cdt,
+                ptype,
+                lt,
+                lno,
+                item,
+                sm.vendor_stock_nbr if (sm and sm.vendor_stock_nbr) else vs,
+                sm.description if (sm and sm.description) else desc,
+                "SHANGHAI PHOENIX IMP.& EXP.CO, LTD",
+                "MINI",
+                qty,
+                season,
+                fac,
+                port,
+                coo,
+                dcountry,
+                sdt,
+                sdt,
+                isdt,
+                isdt,
+            ]
+        )
+
+    if fmt == "csv":
+        s = StringIO()
+        w = csv.writer(s)
+        w.writerow(headers)
+        w.writerows(rows)
+        return s.getvalue().encode("utf-8-sig")
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Line Level"
+    hdr_fill = PatternFill("solid", fgColor="0F4C81")
+    hdr_font = Font(color="FFFFFF", bold=True)
+    ws.append(headers)
+    for cell in ws[1]:
+        cell.fill = hdr_fill
+        cell.font = hdr_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    for r in rows:
+        ws.append(r)
+    for idx in range(1, len(headers) + 1):
+        ws.column_dimensions[get_column_letter(idx)].width = 20
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+

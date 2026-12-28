@@ -24,6 +24,7 @@ backend/data/*.db*
 backend/data/lan_role_codes*.json
 backend/data/*口令*.txt
 *口令分发单*.txt
+正常无变更试跑订单_LineLevel*.xlsx
 backend/data/uploads/
 uploads/
 *.log

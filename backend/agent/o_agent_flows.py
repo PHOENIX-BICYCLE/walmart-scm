@@ -905,3 +905,68 @@ def handle_resolve_exceptions(turn, ent: dict, text: str) -> None:
         "拉一下邮箱最新的 Revision Log",
         "看看所有批次",
     ]
+
+
+def sample_orders_download_action(role: str) -> dict:
+    return A(
+        "dl-clean-sample-orders",
+        "下载《正常无变更试跑订单 Line Level (.xlsx)》",
+        "primary",
+        "export",
+        {
+            "kind": "sample_orders",
+            "batch_id": None,
+            "fmt": "xlsx",
+            "download_url": "/api/core/export/sample_orders?fmt=xlsx",
+            "filename": "正常无变更试跑订单_LineLevel_双品类无异常.xlsx",
+        },
+        role=role,
+    )
+
+
+def handle_reset_test_data(turn) -> None:
+    """Clear all transactional order/batch test data while preserving all foundational master data."""
+    role = turn.role
+    res = turn.tool(
+        "po_list.reset_transactional_test_data",
+        "清空测试订单数据（完整保留基础主数据）",
+        lambda db: pl.reset_transactional_test_data(
+            db, role, keep_session_id=turn.session_id or None
+        ),
+    )
+    turn.ctx.clear()
+    cl = res["cleared"]
+    pr = res["preserved"]
+    rows = [
+        {"scope": "✅ 基础数据（已完整保留）", "item": "车型箱规主数据 (SkuMaster) / Item产地映射", "count": f"{pr['skus']} 款 / {pr['item_mappings']} 条"},
+        {"scope": "✅ 基础数据（已完整保留）", "item": "目的港与跨港拼柜白名单规则", "count": f"{pr['ports']} 个港口 / {pr['port_pair_rules']} 条规则"},
+        {"scope": "✅ 基础数据（已完整保留并复位初始余额）", "item": "工厂预测单底账 (DemandOrderLine)", "count": f"{pr['demand_ledger_lines']} 条"},
+        {"scope": "✅ 基础数据（已完整保留）", "item": "印尼 RCEP 产地证与车架在途台账", "count": f"{pr['rcep_coo_entries']} 份产地证 / {pr['tube_shipments']} 批管件"},
+        {"scope": "🧹 测试数据（已全部归零）", "item": "历史测试订单快照 / 订单行 / 装柜批次 / 异常与协同事件", "count": f"已清空 {cl['snapshots']} 快照 · {cl['po_lines']} 行 · {cl['batches']} 批次"},
+    ]
+    tbl = C.table([("scope", "数据类别"), ("item", "具体数据表"), ("count", "处理结果")], rows)
+    summary_txt = (
+        f"已完成**测试数据清空**（共清除 {cl['batches']} 个测试批次、{cl['po_lines']} 条测试订单行与 {cl['exceptions']} 条异常记录），"
+        f"**全部基础主数据 100% 完整保留**（{pr['skus']} 款车型主数据、{pr['ports']} 个港口规则、{pr['demand_ledger_lines']} 条预测单底账、{pr['rcep_coo_entries']} 份印尼产地证底账均已就绪）！\n"
+        "现在系统处于干净的零订单待收单状态：请**业务运营**直接拖入沃尔玛 `Line Level` 订单表开始第 1 步收单（也可点击下方下载我们为你准备好的**双品类无异常标准试跑样表**，拖入后会自动生成 **批次 `#1` 丹凤自行车** 与 **批次 `#2` 悦驰锂电**，零异常走通全角色正常流程）。"
+    )
+    turn.cards.append(
+        C.card(
+            "receipt",
+            "测试数据已清空 · 基础主数据已完整保留",
+            summary_txt,
+            badges=["测试订单已归零", "基础主数据100%保留", "可从零开始跑全流程"],
+            metrics=[
+                M("当前装柜批次", 0, "批", "success"),
+                M("保留车型主数据", pr["skus"], "款", "success"),
+                M("保留预测单底账", pr["demand_ledger_lines"], "条", "success"),
+                M("保留印尼产地证", pr["rcep_coo_entries"], "份", "success"),
+            ],
+            table_data=tbl,
+            actions=[sample_orders_download_action(role)],
+        )
+    )
+    turn.assistant = summary_txt
+    turn.tag = C.TAG_A2
+    turn.suggested = ["看看所有批次", "查看数据健康分", "查一下印尼产地证核销和缺口"]
+

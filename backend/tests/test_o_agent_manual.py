@@ -393,3 +393,99 @@ def test_conversational_exception_triage_fix_dim_and_buyer_mail(client):
     after_mail_cnt = len(ok(client.get(CORE + "exceptions", headers={"X-Role": "ops_tang"})))
     assert after_mail_cnt <= after_dim_cnt
 
+
+def test_clean_reset_and_7_role_unchanged_happy_path_end_to_end(client):
+    # Step 0: Factory cannot reset test data; Ops clears test data while preserving all master data
+    assert chat(client, "factory_yc", "清空测试数据保留基础数据")["cards"][0]["card_type"] == "error"
+    rst = chat(client, "ops_tang", "清空测试数据保留基础数据")
+    assert_reply_shape(rst, "ops_tang")
+    assert ok(client.get(CORE + "batches", headers={"X-Role": "ops_tang"})) == []
+    st = ok(client.get(CORE + "stats", headers={"X-Role": "ops_tang"}))
+    assert st["snapshots"] == [] and st["batches"] == 0
+    assert st["demand_lines"] > 0 and st["certificates"] > 0 and st["active_skus"] > 0
+
+    # Briefing on clean slate offers 1-click sample download without crashing
+    br = ok(client.get("/api/agent/briefing?role=ops_tang", headers={"X-Role": "ops_tang"}))
+    assert any("/api/core/export/sample_orders" in a.get("payload", {}).get("download_url", "") for a in br["cards"][0]["actions"])
+
+    # Step 1 (业务运营): Download clean sample Line Level & upload into empty order DB -> 0 exceptions, Batches #1 (DF BIKE) & #2 (YC EBIKE)
+    sample_resp = client.get(CORE + "export/sample_orders?fmt=xlsx", headers={"X-Role": "ops_tang"})
+    assert sample_resp.status_code == 200 and sample_resp.content[:2] == b"PK"
+    up_rep = ok(
+        upload(
+            client,
+            "ops_tang",
+            sample_resp.content,
+            "正常无变更试跑订单_LineLevel_双品类无异常.xlsx",
+        )
+    )
+    assert_reply_shape(up_rep, "ops_tang")
+    batches = ok(client.get(CORE + "batches", headers={"X-Role": "ops_tang"}))
+    assert [b["batch_id"] for b in batches] == [1, 2]
+    assert batches[0]["factory"] == "DF" and batches[0]["category"] == "BIKE" and batches[0]["qty"] == 317
+    assert batches[1]["factory"] == "YC" and batches[1]["category"] == "EBIKE" and batches[1]["qty"] == 243
+    assert ok(client.get(CORE + "exceptions", headers={"X-Role": "ops_tang"})) == []
+
+    # Ops plans #1 (DF BIKE) & #2 (YC EBIKE with SH container calc), keeping original PO quantities unchanged
+    assert_reply_shape(chat(client, "ops_tang", "把 1 纳入规划"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "导出 1 返表"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "把 1 提交锁单审批"), "ops_tang")
+
+    assert_reply_shape(chat(client, "ops_tang", "把 2 纳入规划"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "帮我算一下 2 的柜子"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "把 2 提交锁单审批"), "ops_tang")
+
+    # Step 2 (锁单审批人): Lock #1 and #2 at exact original PO quantities (no D7 / RevLog needed!)
+    assert_reply_shape(chat(client, "approver_mini", "把 1 锁单"), "approver_mini")
+    assert_reply_shape(chat(client, "approver_mini", "按最小改动锁单 2"), "approver_mini")
+    assert core_batch(client, 1)["status"] == "LOCKED" and core_batch(client, 1)["qty"] == 317
+    assert core_batch(client, 2)["status"] == "LOCKED" and core_batch(client, 2)["qty"] == 243
+
+    # Step 3 (业务运营): Write off forecast demand orders & issue formal demand orders
+    assert_reply_shape(chat(client, "ops_tang", "帮 1 核销要货单"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "帮 2 核销要货单"), "ops_tang")
+
+    # Step 4 (丹凤工厂) & Step 5 (悦驰工厂): Confirm exact plan packing & cargo ready for inspection (with strict cross-factory isolation)
+    assert chat(client, "factory_df", "2 货好申请验货")["cards"][0]["card_type"] == "error"
+    assert_reply_shape(chat(client, "factory_df", "回填 1 实装按计划一致"), "factory_df")
+    assert_reply_shape(chat(client, "factory_df", "1 货好申请验货"), "factory_df")
+
+    assert chat(client, "factory_yc", "1 货好申请验货")["cards"][0]["card_type"] == "error"
+    assert_reply_shape(chat(client, "factory_yc", "回填 2 实装按计划一致"), "factory_yc")
+    assert_reply_shape(chat(client, "factory_yc", "2 货好申请验货"), "factory_yc")
+
+    # Step 6 (业务运营): Submit BV inspection booking in Retail Link
+    assert_reply_shape(chat(client, "ops_tang", "预约 1 BV验货"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "预约 2 BV验货"), "ops_tang")
+
+    # Step 7 (自行车单证) & Step 8 (锂电与禧玛诺单证): Pay BV fee, transfer bank slip, verify RCEP COO & export customs list
+    assert chat(client, "doc_gan", "登记 2 验货水单已付")["cards"][0]["card_type"] == "error"
+    assert_reply_shape(chat(client, "doc_gan", "登记 1 验货水单已付"), "doc_gan")
+    assert_reply_shape(chat(client, "doc_gan", "查一下印尼产地证核销和缺口"), "doc_gan")
+    assert_reply_shape(chat(client, "doc_gan", "导出 1 报关清单"), "doc_gan")
+
+    assert chat(client, "doc_he", "登记 1 验货水单已付")["cards"][0]["card_type"] == "error"
+    assert_reply_shape(chat(client, "doc_he", "登记 2 验货水单已付"), "doc_he")
+    assert_reply_shape(chat(client, "doc_he", "查一下印尼产地证核销和缺口"), "doc_he")
+    assert_reply_shape(chat(client, "doc_he", "导出 2 报关清单"), "doc_he")
+
+    # Step 9 (业务运营): Send bank slip to BV, record inspection PASS, and close BV invoice
+    for bid in (1, 2):
+        assert_reply_shape(chat(client, "ops_tang", f"{bid} 水单已发BV并催票"), "ops_tang")
+        assert_reply_shape(chat(client, "ops_tang", f"登记 {bid} 批次验货通过"), "ops_tang")
+        assert_reply_shape(chat(client, "ops_tang", f"{bid} BV发票已回"), "ops_tang")
+
+    # Step 10 (管理层 + 业务运营): Inspect control tower & generate single authoritative Final PO LIST for Feishu Kanban
+    assert_reply_shape(chat(client, "exec_boss", "查看全链路控制塔"), "exec_boss")
+    assert_reply_shape(chat(client, "exec_boss", "输出最终版 PO LIST 对接飞书"), "exec_boss")
+    assert_reply_shape(chat(client, "ops_tang", "同步最终版 PO LIST 到飞书看板"), "ops_tang")
+
+    final_po = ok(client.get(CORE + "feishu/po-list", headers={"X-Role": "ops_tang"}))
+    assert final_po["total_lines"] == 6 and final_po["total_pos"] == 2
+    assert final_po["total_qty_orig"] == 560 and final_po["total_qty_final"] == 560
+    assert all(r["po_status"] == "📦 已出运" for r in final_po["rows"])
+    assert all(r["d7_revlog_status"] == "原单一致·无需D7/D9" for r in final_po["rows"])
+    assert all("发票已回" in r["bv_payment_status"] for r in final_po["rows"])
+    assert all("已匹配" in r["coo_rcep_status"] for r in final_po["rows"])
+
+
