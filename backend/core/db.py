@@ -52,6 +52,11 @@ SessionLocal = sessionmaker(
 def init_db() -> None:
     from . import models  # noqa: F401
 
+    try:
+        from backend.agent import models as _agent_models  # noqa: F401
+    except ImportError:
+        pass
+
     Base.metadata.create_all(bind=engine)
 
 

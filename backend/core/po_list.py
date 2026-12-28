@@ -1542,6 +1542,7 @@ def reset_transactional_test_data(
     try:
         from backend.agent.models import AgentAttachment, AgentMessage, AgentSession
 
+        AgentSession.metadata.create_all(bind=db.get_bind(), checkfirst=True)
         db.query(AgentAttachment).delete(synchronize_session=False)
         if keep_session_id:
             db.query(AgentMessage).filter(
