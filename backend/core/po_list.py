@@ -1540,9 +1540,9 @@ def reset_transactional_test_data(
 
     # 2. Clear test chat attachments & old test sessions while keeping current live session if any
     try:
-        from backend.agent.models import AgentAttachment, AgentMessage, AgentSession
+        from backend.agent.models import AGENT_TABLES, AgentAttachment, AgentMessage, AgentSession
 
-        AgentSession.metadata.create_all(bind=db.get_bind(), checkfirst=True)
+        AgentSession.metadata.create_all(bind=db.connection(), tables=AGENT_TABLES, checkfirst=True)
         db.query(AgentAttachment).delete(synchronize_session=False)
         if keep_session_id:
             db.query(AgentMessage).filter(

@@ -154,7 +154,7 @@ def extract_batches(text: str, all_ids: set[int]) -> tuple[list[int], list[int]]
                     add(g, True)
 
     soft_patterns = [
-        r"(?i)(?<![\dA-Za-z.])(\d{1,4})\s*(?:的)?\s*(?:悦驰|丹凤|柜子|柜|排柜|装箱|方案|验货|货好|水单|缺料|延期|回填|实装|控制塔|节点|修订表|核销|锁|解锁|提交|审批|送审|退回|驳回|取消|revision|revlog|bv|d7|d9|船期|替代|全部|按原数|按计划|按原单)",
+        r"(?i)(?<![\dA-Za-z.])(\d{1,4})\s*(?:的)?\s*(?:悦驰|丹凤|柜子|柜|排柜|装箱|方案|验货|货好|水单|缺料|延期|回填|实装|控制塔|节点|修订表|核销|锁|解锁|提交|审批|送审|退回|驳回|取消|预约|提|寄送|申请|转|转交|发|确认|完成|系统|报关|出运|装船|印尼|产地证|revision|revlog|bv|erp|d7|d9|船期|替代|全部|按原数|按计划|按原单)",
         r"(?<![\dA-Za-z.])(\d{1,4})\s*[/、,和与]\s*(\d{1,4})(?![\d.])",
         r"(?<![\dA-Za-z.])(\d{1,4})\s*(?:现在|目前|接下来|已经|当前|怎么样|状态|进度|已提|水单|已查|已付|已发|已收|已回|全部)",
         r"(?:^|[\s，,、：:])(\d{1,4})\s*$",
@@ -425,7 +425,9 @@ def classify_intent(text: str, ent: dict) -> str:
         return "unlock"
     if has("提交") and has("审批", "审核", "mini", "复审", "送审", "锁单"):
         return "submit"
-    if has("锁单", "锁定", "审批并锁", "审批通过", "批准锁单", "同意锁", "lock"):
+    if (ent.get("_batch_explicit") or not has("查看", "看看", "有哪些", "待审批", "待锁单", "列表")) and has(
+        "锁单", "锁定", "审批并锁", "审批通过", "批准锁单", "同意锁", "lock"
+    ):
         return "lock"
     if ent.get("_batch_explicit") and has("审批", "批一下") and not has("提交", "拍板", "审阅"):
         return "lock"
@@ -463,25 +465,34 @@ def classify_intent(text: str, ent: dict) -> str:
         return "edit"
 
     # ---- 1b. Manual §7 BV booking / payment slip / invoice dual-track ---
-    if has(
-        "水单",
-        "催票",
-        "催发票",
-        "催bv",
-        "bv发票",
-        "验货发票",
-        "验货账单",
-        "验货付款",
-        "提erp付款",
-        "预约bv",
-        "预约 bv",
-        "预约验货",
-        "验货预约",
-        "货好",
-        "货已备好",
-        "申请验货",
-        "发验货表",
-    ) or (has("预约") and has("bv", "验货")):
+    if (
+        has(
+            "水单",
+            "催票",
+            "催发票",
+            "催bv",
+            "bv发票",
+            "bv付款",
+            "bv 付款",
+            "验货发票",
+            "验货账单",
+            "验货付款",
+            "提erp",
+            "erp付款",
+            "erp 付款",
+            "付款申请",
+            "预约bv",
+            "预约 bv",
+            "预约验货",
+            "验货预约",
+            "货好",
+            "货已备好",
+            "申请验货",
+            "发验货表",
+        )
+        or (has("预约") and has("bv", "验货"))
+        or (has("付款") and has("bv", "erp", "验货"))
+    ):
         return "bv_flow"
     if has("验货", "质检", "验厂", "inspect"):
         return "inspect"
@@ -564,13 +575,13 @@ def classify_intent(text: str, ent: dict) -> str:
         return "otif_delay"
 
     # ---- 6. control tower / feishu events -------------------------------
-    if has("节点", "控制塔", "走到哪", "到哪了", "到哪个", "进度", "链路", "tower", "怎么样", "到哪"):
+    if has("节点", "控制塔", "走到哪", "到哪了", "到哪个", "进度", "链路", "tower", "怎么样", "到哪", "确认出运", "出运完成", "已出运", "装船完成", "已装船"):
         return "tower"
     if has("飞书", "推送", "协同动态", "事件记录", "events", "通知记录"):
         return "events"
 
     # ---- 7. briefing / risk ---------------------------------------------
-    if has("晨报", "简报", "早报", "今天", "今日", "待办", "急事", "总览", "概览", "早上好", "待拍板事项", "有什么待拍板", "briefing"):
+    if has("晨报", "简报", "早报", "今天", "今日", "待办", "急事", "总览", "概览", "全局", "态势", "管理层", "待审批", "待锁单", "早上好", "待拍板事项", "有什么待拍板", "briefing"):
         return "briefing"
     if has("甩柜", "风险", "拍板", "决策", "怎么办", "怎么处理", "如何处置", "risk"):
         return "risk"

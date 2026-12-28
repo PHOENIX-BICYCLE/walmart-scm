@@ -158,7 +158,7 @@ def assert_reply_shape(reply, role):
         )
         for key in ("title", "summary", "badges", "metrics", "options", "actions"):
             assert key in card
-        if card["card_type"] in ("receipt", "table", "error", "diff", "inspection", "writeoff", "batch"):
+        if card["card_type"] in ("briefing", "receipt", "table", "error", "diff", "inspection", "writeoff", "batch"):
             assert card["options"] == []
         else:
             assert 1 <= len(card["options"]) <= 3

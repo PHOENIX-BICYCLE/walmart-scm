@@ -96,7 +96,7 @@ def transition(
         "request": (["LOCKED", "RELOCKED"], "CHANGE_REQUESTED", [OPS, *DOC]),
         "unlock": (["CHANGE_REQUESTED"], "UNLOCKED", [OPS, MINI]),
         "relock": (["UNLOCKED"], "RELOCKED", [OPS, MINI]),
-        "edit": (["DRAFT", "PLANNING", "UNLOCKED"], b.status, [OPS, MINI]),
+        "edit": (["DRAFT", "PLANNING", "UNLOCKED"], b.status, [OPS, MINI, *FACT]),
         "feedback": (list(FROZEN), b.status, FACT),
     }
     if action not in rules:

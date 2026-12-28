@@ -605,4 +605,93 @@ def test_all_6_order_change_flows_alongside_normal_flow(client):
     assert all(r["po_status"] == "🏭 已下要货单" for r in by_po["0118816957"])
 
 
+def test_real_phoenix_workbooks_7_roles_end_to_end(client):
+    """Run all 7 roles end-to-end on Phoenix's actual production Excel files in backend/data/source."""
+    from backend.core.config import SOURCE_DIR
+
+    dec2 = SOURCE_DIR / "美国Line_Level_GM_DEC_2_2026_1796179082663.xlsx"
+    dec8 = SOURCE_DIR / "up_20261209125143_9bdfea_美国Line_Level_GM_DEC_8_2026_1796690634198.xlsx"
+    ret_df = SOURCE_DIR / "SGPO0130813954DF返表12.2.xlsx"
+    ret_yc = SOURCE_DIR / "SGPO0130813953YC返表12.2.xlsx"
+
+    assert_reply_shape(chat(client, "ops_tang", "清空测试数据保留基础数据"), "ops_tang")
+    up_dec2 = ok(upload(client, "ops_tang", dec2.read_bytes(), dec2.name))
+    assert "1312" in up_dec2["assistant_message"]
+
+    assert_reply_shape(chat(client, "ops_tang", "帮我算一下 261 的柜子"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "帮我算一下 260 的柜子"), "ops_tang")
+
+    # Factories drop authentic multi-container merged-cell DF & YC return workbooks pre-lock
+    r_df_pre = ok(
+        client.post(
+            "/api/agent/upload",
+            headers={"X-Role": "factory_df"},
+            data={"message": "批次 261"},
+            files={"file": (ret_df.name, ret_df.read_bytes())},
+        )
+    )
+    assert "工厂返表已自动回写" in r_df_pre["cards"][0]["title"]
+    assert core_batch(client, 261)["qty"] == 512
+
+    r_yc_pre = ok(
+        client.post(
+            "/api/agent/upload",
+            headers={"X-Role": "factory_yc"},
+            data={"message": "批次 260"},
+            files={"file": (ret_yc.name, ret_yc.read_bytes())},
+        )
+    )
+    assert "工厂返表已自动回写" in r_yc_pre["cards"][0]["title"]
+    assert core_batch(client, 260)["qty"] == 356
+
+    # Ops locks #261 directly; Ops submits #260 and Lock Approver locks #260
+    assert_reply_shape(chat(client, "ops_tang", "把 261 锁单"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "提交 260 给锁单审批"), "ops_tang")
+    assert_reply_shape(chat(client, "approver_mini", "查看今天待审批锁单"), "approver_mini")
+    assert_reply_shape(chat(client, "approver_mini", "批准锁单 260"), "approver_mini")
+
+    assert_reply_shape(chat(client, "ops_tang", "导出 261 D7"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "261 系统 Revision Log 已提交并终审通过"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "260 系统 Revision Log 已提交并终审通过"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "帮 261 核销要货单"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "帮 260 核销要货单"), "ops_tang")
+
+    # 6 days later: Dec 8 real Walmart update arrives -> 423 lock protection keeps #261=512 & #260=356 intact
+    up_dec8 = ok(upload(client, "ops_tang", dec8.read_bytes(), dec8.name))
+    assert any("423" in b for b in up_dec8["cards"][0]["badges"])
+    assert core_batch(client, 261)["qty"] == 512 and core_batch(client, 260)["qty"] == 356
+
+    # Post-lock actuals, cargo ready, BV booking & inspection PASS, Doc ERP payment + bank slip + RCEP COO + customs
+    assert_reply_shape(chat(client, "factory_df", "回填 261 实装按计划一致"), "factory_df")
+    assert_reply_shape(chat(client, "factory_yc", "回填 260 实装按计划一致"), "factory_yc")
+    assert_reply_shape(chat(client, "factory_df", "261 货好申请验货"), "factory_df")
+    assert_reply_shape(chat(client, "factory_yc", "260 货好申请验货"), "factory_yc")
+    assert "批次 #261" in chat(client, "ops_tang", "261 预约 BV 验货")["assistant_message"]
+    assert "批次 #260" in chat(client, "ops_tang", "260 预约 BV 验货")["assistant_message"]
+    assert_reply_shape(chat(client, "ops_tang", "261 验货通过"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "260 验货通过"), "ops_tang")
+
+    assert "单证已在ERP提交" in chat(client, "doc_gan", "261 寄送 BV 付款申请")["assistant_message"]
+    assert "单证已完成付款" in chat(client, "doc_gan", "261 水单已回传")["assistant_message"]
+    assert "512" in chat(client, "doc_gan", "查看 261 印尼产地证与车架管料")["assistant_message"]
+    assert_reply_shape(chat(client, "doc_gan", "导出 261 报关清单"), "doc_gan")
+    assert_reply_shape(chat(client, "doc_gan", "261 确认出运完成"), "doc_gan")
+
+    assert "单证已在ERP提交" in chat(client, "doc_he", "260 寄送 BV 付款申请")["assistant_message"]
+    assert "单证已完成付款" in chat(client, "doc_he", "260 水单已回传")["assistant_message"]
+    assert_reply_shape(chat(client, "doc_he", "导出 260 报关清单"), "doc_he")
+    assert_reply_shape(chat(client, "doc_he", "260 确认出运完成"), "doc_he")
+    assert_reply_shape(chat(client, "ops_tang", "261 水单发 BV 并催票"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "260 水单发 BV 并催票"), "ops_tang")
+
+    assert_reply_shape(chat(client, "exec_boss", "查看管理层全局态势"), "exec_boss")
+    assert_reply_shape(chat(client, "ops_tang", "同步最终版 PO LIST 到飞书看板"), "ops_tang")
+
+    pol_261 = ok(client.get(CORE + "feishu/po-list?batch_id=261", headers={"X-Role": "ops_tang"}))
+    pol_260 = ok(client.get(CORE + "feishu/po-list?batch_id=260", headers={"X-Role": "ops_tang"}))
+    assert all(r["po_status"] == "📦 已出运" for r in pol_261["rows"] + pol_260["rows"])
+    assert any("26SC0034Y" in r["erp_order_no"] for r in pol_261["rows"])
+    assert any("26SC0033Y" in r["erp_order_no"] for r in pol_260["rows"])
+
+
 

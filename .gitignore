@@ -25,6 +25,7 @@ backend/data/*口令*.txt
 *口令分发单*.txt
 *试跑订单_LineLevel*.xlsx
 *比对测试_LineLevel*.xlsx
+实际业务原表_可直接拖入测试/
 backend/data/uploads/
 uploads/
 *.log

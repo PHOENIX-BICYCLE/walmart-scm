@@ -91,26 +91,57 @@ def parse_factory_return_rows(content: bytes, filename: str = "") -> list[dict]:
                 col_map = cand
                 hdr_row = r_idx
                 break
-        if hdr_row < 0:
-            return []
-        items: list[dict] = []
-        for row in ws.iter_rows(min_row=hdr_row + 2, values_only=True):
-            if not row or not any(row):
-                continue
-            po_v = clean_id(row[col_map["po"]], 10) if col_map["po"] < len(row) else ""
-            sku_v = clean_id(row[col_map["sku"]]) if col_map["sku"] < len(row) else ""
-            q_raw = row[col_map["qty"]] if col_map["qty"] < len(row) else None
-            if q_raw is None or str(q_raw).strip() == "":
-                continue
-            try:
-                q_int = int(float(str(q_raw).strip()))
-            except ValueError:
-                continue
-            if po_v and sku_v and q_int >= 0:
-                items.append({"po": po_v, "sku": sku_v, "qty": q_int})
-        return items
+        if hdr_row >= 0:
+            items: list[dict] = []
+            for row in ws.iter_rows(min_row=hdr_row + 2, values_only=True):
+                if not row or not any(row):
+                    continue
+                po_v = clean_id(row[col_map["po"]], 10) if col_map["po"] < len(row) else ""
+                sku_v = clean_id(row[col_map["sku"]]) if col_map["sku"] < len(row) else ""
+                q_raw = row[col_map["qty"]] if col_map["qty"] < len(row) else None
+                if q_raw is None or str(q_raw).strip() == "":
+                    continue
+                try:
+                    q_int = int(float(str(q_raw).strip()))
+                except ValueError:
+                    continue
+                if po_v and sku_v and q_int >= 0:
+                    items.append({"po": po_v, "sku": sku_v, "qty": q_int})
+            if items:
+                return items
     finally:
         wb.close()
+
+    # Fallback: authentic Phoenix DF/YC multi-container / merged-FCL return workbooks (e.g. SGPO0130813954DF返表12.2.xlsx)
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from backend.core.engines.return_sheet import parse_factory_return
+
+    try:
+        with TemporaryDirectory() as tmp_dir:
+            safe_name = Path(filename or "return.xlsx").name
+            if not safe_name.lower().endswith(".xlsx"):
+                safe_name += ".xlsx"
+            tmp_path = Path(tmp_dir) / safe_name
+            tmp_path.write_bytes(raw)
+            parsed_rows = parse_factory_return(tmp_path)
+    except Exception:  # noqa: BLE001
+        return []
+    if not parsed_rows:
+        return []
+    agg: dict[tuple[str, str], int] = {}
+    order_keys: list[tuple[str, str]] = []
+    for r in parsed_rows:
+        po_v = clean_id(r.get("po_nbr"), 10)
+        sku_v = clean_id(r.get("item_number"))
+        q_int = int(r.get("factory_qty") or 0)
+        if po_v and sku_v and q_int >= 0:
+            key = (po_v, sku_v)
+            if key not in agg:
+                agg[key] = 0
+                order_keys.append(key)
+            agg[key] += q_int
+    return [{"po": k[0], "sku": k[1], "qty": agg[k]} for k in order_keys]
 
 
 def infer_batches_from_po_sku_rows(turn, rows: list[dict]) -> list[int]:
@@ -149,10 +180,17 @@ def infer_batches_from_po_sku_rows(turn, rows: list[dict]) -> list[int]:
 
 def handle_factory_return_upload(turn, rows: list[dict], filename: str, batch_id: int | None) -> bool:
     """Process an uploaded Factory Return Sheet by auto-mapping (po, sku) -> line_id."""
+    from .intents import extract_batches
+
     role = turn.role
     if not rows:
         return False
     target_bid = batch_id
+    if target_bid is None and getattr(turn, "message", ""):
+        vis_ids = {int(b["batch_id"]) for b in turn.visible_batches()}
+        note_bids, _ = extract_batches(turn.message, vis_ids)
+        if note_bids:
+            target_bid = note_bids[0]
     if target_bid is None:
         cands = infer_batches_from_po_sku_rows(turn, rows)
         if cands:
@@ -172,7 +210,7 @@ def handle_factory_return_upload(turn, rows: list[dict], filename: str, batch_id
             (r for r in rows if str(r["po"]) == str(ln["po"]) and str(r["sku"]) == str(ln["sku"])),
             None,
         )
-        if hit is None:
+        if hit is None and len({str(r["po"]) for r in rows if r.get("po")}) <= 1:
             hit = next((r for r in rows if str(r["sku"]) == str(ln["sku"])), None)
         if hit is not None:
             q_map[str(ln["line_id"])] = int(hit["qty"])
@@ -189,16 +227,16 @@ def handle_factory_return_upload(turn, rows: list[dict], filename: str, batch_id
         return False
 
     st = detail.get("status")
-    if role in FACT:
-        if st not in ("LOCKED", "CHANGE_REQUESTED", "RELOCKED"):
-            raise HTTPException(409, f"批次 #{target_bid} 当前处于「{C.status_cn(st)}」，需待业务锁单后再由工厂正式回填实装数量")
+    if role in FACT and st in ("LOCKED", "CHANGE_REQUESTED", "RELOCKED"):
         act_type = "feedback"
         res = turn.tool(
             "batch_lock.transition",
             "工厂算柜返表自动回填",
             lambda db: batch_lock.transition(db, role, target_bid, "feedback", quantities=q_map),
         )
-    elif role in (OPS, MINI) and st in ("DRAFT", "PLANNING", "UNLOCKED"):
+    elif role in (OPS, MINI, *FACT) and st in ("DRAFT", "PLANNING", "UNLOCKED"):
+        if role in FACT and st == "UNLOCKED":
+            raise HTTPException(409, f"批次 #{target_bid} 当前处于解锁改单中，请由业务运营确认重锁后再回填")
         act_type = "edit"
         res = turn.tool(
             "batch_lock.transition",
@@ -505,14 +543,22 @@ def handle_bv_flow(turn, ent: dict, text: str, no_batch_fn) -> None:
     if not bid:
         no_batch_fn(turn, "验货预约与付款水单流转")
         return
-    low = text.lower()
-    if any(w in low for w in ("发票已回", "收到bv发票", "发票已收", "发票闭环")):
+    low = text.lower().replace(" ", "")
+    if any(w in low for w in ("发票已回", "收到bv发票", "发票已收", "发票闭环", "bv发票已收")):
         step = "invoice_closed"
-    elif any(w in low for w in ("发水单给bv", "水单已发", "催票", "催发票", "催bv")):
+    elif any(w in low for w in ("发水单给bv", "水单发bv", "水单已发bv", "催票", "催发票", "催bv")) or (
+        turn.role in (OPS, MINI) and "水单已发" in low
+    ):
         step = "send_bv_invoice"
-    elif any(w in low for w in ("水单已付", "转水单", "已转水单", "水单已出", "付款完成", "付款水单")):
+    elif any(
+        w in low
+        for w in ("水单已付", "水单已回", "水单回传", "回传水单", "转水单", "转交水单", "已转水单", "水单已出", "付款完成", "付款水单")
+    ) or (turn.role in DOC and "水单" in low):
         step = "upload_slip"
-    elif any(w in low for w in ("提erp付款", "提交验货付款", "账单转单证", "申请验货付款")):
+    elif any(
+        w in low
+        for w in ("提erp", "erp付款", "提交验货付款", "账单转单证", "申请验货付款", "寄送bv付款", "申请bv付款", "bv付款申请", "bv付款")
+    ):
         step = "submit_payment"
     elif "预约" in low and ("bv" in low or "验货" in low):
         step = "book_bv"
