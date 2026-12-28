@@ -305,15 +305,18 @@ def test_reverse_flows_d7_reject_po_cancel_and_otif_delay(client):
 
 
 def test_lan_multi_user_role_key_enforcement(client, tmp_path, monkeypatch):
+    import json
     from backend.core import lan_auth
 
     codes_file = tmp_path / "lan_codes.json"
+    # Simulate an older v1 random codes file to verify automatic upgrade to 123456
+    codes_file.write_text(json.dumps({"ops_tang": "OLDKEY"}), encoding="utf-8")
     monkeypatch.setenv("PHOENIX_LAN_AUTH", "1")
     monkeypatch.setenv("PHOENIX_LAN_CODES_PATH", str(codes_file))
 
     codes = lan_auth.ensure_role_codes(codes_file)
     assert set(codes) == set(ROLES)
-    assert all(len(v) == 6 for v in codes.values())
+    assert all(v == "123456" for v in codes.values())
 
     # 1. /health and /api/auth/status remain reachable; unauthenticated /api/agent & /api/core return 401
     st = ok(client.get("/api/auth/status", headers={"X-Role": "ops_tang"}))
@@ -321,27 +324,18 @@ def test_lan_multi_user_role_key_enforcement(client, tmp_path, monkeypatch):
     assert client.get("/api/agent/briefing?role=ops_tang", headers={"X-Role": "ops_tang"}).status_code == 401
     assert client.get(CORE + "feishu/po-list", headers={"X-Role": "ops_tang"}).status_code == 401
 
-    # 2. Wrong code or using factory_yc's code while claiming ops_tang is rejected with 401
+    # 2. Wrong code is rejected with 401; default 123456 succeeds and still enforces role RBAC (403 for factory)
     assert (
         client.post("/api/auth/verify", json={"role": "ops_tang", "access_key": "000000"}).status_code
         == 401
     )
-    assert (
-        client.get(
-            CORE + "feishu/po-list",
-            headers={"X-Role": "ops_tang", "X-Role-Key": codes["factory_yc"]},
-        ).status_code
-        == 401
-    )
-
-    # 3. Valid role + matching 6-char code succeeds and locks factory_yc within factory RBAC
-    ver = ok(client.post("/api/auth/verify", json={"role": "ops_tang", "access_key": codes["ops_tang"].lower()}))
+    ver = ok(client.post("/api/auth/verify", json={"role": "ops_tang", "access_key": "123456"}))
     assert ver["ok"] is True and ver["role"] == "ops_tang"
 
     ops_po = ok(
         client.get(
             CORE + "feishu/po-list",
-            headers={"X-Role": "ops_tang", "X-Role-Key": codes["ops_tang"]},
+            headers={"X-Role": "ops_tang", "X-Role-Key": "123456"},
         )
     )
     assert ops_po["total_lines"] > 0
@@ -349,7 +343,18 @@ def test_lan_multi_user_role_key_enforcement(client, tmp_path, monkeypatch):
     assert (
         client.get(
             CORE + "feishu/po-list",
-            headers={"X-Role": "factory_yc", "X-Role-Key": codes["factory_yc"]},
+            headers={"X-Role": "factory_yc", "X-Role-Key": "123456"},
         ).status_code
         == 403
+    )
+
+    # 3. Custom distinct per-role codes (with _version=2) remain preserved and block cross-role spoofing
+    custom = {"_version": 2, **{r: f"KEY{i:03d}" for i, r in enumerate(ROLES)}}
+    codes_file.write_text(json.dumps(custom), encoding="utf-8")
+    assert (
+        client.get(
+            CORE + "feishu/po-list",
+            headers={"X-Role": "ops_tang", "X-Role-Key": custom["factory_yc"]},
+        ).status_code
+        == 401
     )

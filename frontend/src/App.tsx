@@ -724,7 +724,7 @@ export const App: React.FC = () => {
               autoComplete="off"
               value={loginCode}
               onChange={(e) => setLoginCode(e.target.value)}
-              placeholder="输入管理员分发的 6 位口令（本机浏览器将自动记住）"
+              placeholder="输入 6 位岗位口令（演示默认 123456，浏览器自动记住）"
               autoFocus
             />
           </label>

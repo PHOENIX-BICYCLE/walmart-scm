@@ -80,34 +80,40 @@ def detect_lan_urls(port: int = 8098) -> list[str]:
     return [f"http://{ip}:{port}" for ip in ips]
 
 
+DEFAULT_DEMO_CODE = "123456"
+
+
 def ensure_role_codes(path: Path | None = None) -> dict[str, str]:
-    """Load or atomically initialize 6-character access codes for all 7 roles."""
+    """Load or initialize 6-character access codes for all 7 roles (defaults to 123456 for demo)."""
     target = path or Path(os.environ.get("PHOENIX_LAN_CODES_PATH", str(CODES_PATH)))
     target.parent.mkdir(parents=True, exist_ok=True)
+    default_code = (os.environ.get("PHOENIX_LAN_DEFAULT_CODE") or DEFAULT_DEMO_CODE).strip().upper()
     codes: dict[str, str] = {}
+    is_v2 = False
     if target.is_file():
         try:
             loaded = json.loads(target.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                codes = {str(k): str(v).strip().upper() for k, v in loaded.items() if v}
+            if isinstance(loaded, dict) and loaded.get("_version") == 2:
+                is_v2 = True
+                codes = {
+                    str(k): str(v).strip().upper()
+                    for k, v in loaded.items()
+                    if k in ALL and v
+                }
         except Exception:  # noqa: BLE001
             codes = {}
-    changed = False
-    used = set(codes.values())
+    changed = not is_v2
     for r in ALL:
         if r not in codes or len(codes[r]) < 4:
-            cand = _generate_code(6)
-            while cand in used:
-                cand = _generate_code(6)
-            codes[r] = cand
-            used.add(cand)
+            codes[r] = default_code
             changed = True
     if changed or not target.is_file():
+        payload = {"_version": 2, **codes}
         target.write_text(
-            json.dumps(codes, ensure_ascii=False, indent=2) + "\n",
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
-    return codes
+    return {r: codes[r] for r in ALL}
 
 
 def verify_role_key(role: str | None, key: str | None, path: Path | None = None) -> bool:
