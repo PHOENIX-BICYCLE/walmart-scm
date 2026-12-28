@@ -485,3 +485,124 @@ def test_clean_reset_and_7_role_unchanged_happy_path_end_to_end(client):
     assert all("已匹配" in r["coo_rcep_status"] for r in final_po["rows"])
 
 
+def test_all_6_order_change_flows_alongside_normal_flow(client):
+    # First run the complete normal unchanged-order flow (#1 DF BIKE & #2 YC EBIKE -> 📦 已出运)
+    test_clean_reset_and_7_role_unchanged_happy_path_end_to_end(client)
+
+    # Upload workbook ②: cumulative Line Level adding change-scenario batches #3, #4, #5, #6 without touching #1 & #2
+    chg_xlsx = client.get(CORE + "export/change_orders?fmt=xlsx", headers={"X-Role": "ops_tang"})
+    assert chg_xlsx.status_code == 200 and chg_xlsx.content[:2] == b"PK"
+    up_chg = ok(
+        upload(
+            client,
+            "ops_tang",
+            chg_xlsx.content,
+            "2_各类订单变更试跑订单_LineLevel_全场景.xlsx",
+        )
+    )
+    assert_reply_shape(up_chg, "ops_tang")
+    all_b = ok(client.get(CORE + "batches", headers={"X-Role": "ops_tang"}))
+    assert [b["batch_id"] for b in all_b] == [1, 2, 3, 4, 5, 6]
+    # #1 and #2 remain untouched
+    assert core_batch(client, 1)["status"] == "LOCKED" and core_batch(client, 1)["inspection"] == "PASS"
+    assert core_batch(client, 2)["status"] == "LOCKED" and core_batch(client, 2)["inspection"] == "PASS"
+
+    # --- Change Flow 1: Container qty adjustment -> D7 export -> D7 rejection (reverse) -> re-adjust -> Lock -> Dual-stage RevLog (#3) ---
+    assert_reply_shape(chat(client, "ops_tang", "帮我算一下 3 的柜子"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "把 3 的 677619099 改成 95"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "生成 3 的 D7 修订表"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "把 3 提交锁单审批"), "ops_tang")
+    assert core_batch(client, 3)["status"] == "MINI_REVIEW"
+
+    # Reverse branch: Walmart buyer disagrees with +9 qty D7 -> revert to PLANNING -> re-adjust to +5 (91 pcs = 361 total)
+    assert_reply_shape(chat(client, "ops_tang", "不同意 3 方案退回重调，加量过多"), "ops_tang")
+    assert core_batch(client, 3)["status"] == "PLANNING"
+    assert_reply_shape(chat(client, "ops_tang", "把 3 的 677619099 改成 91"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "生成 3 的 D7 修订表"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "把 3 锁单"), "ops_tang")
+    assert core_batch(client, 3)["status"] == "LOCKED" and core_batch(client, 3)["qty"] == 361
+    assert_reply_shape(chat(client, "ops_tang", "登记 3 已提 Revision Log"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "3 的 Revision Log 终审通过"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "帮 3 核销要货单"), "ops_tang")
+
+    # --- Change Flow 2: Post-lock modification -> 423 guard -> evidence unlock -> edit -> relock (#3) ---
+    blk_edit = chat(client, "ops_tang", "把 3 的 677619099 改成 88")
+    assert blk_edit["cards"][0]["card_type"] == "error" and "423" in blob(blk_edit["cards"][0]["badges"])
+    assert core_batch(client, 3)["qty"] == 361
+
+    assert_reply_shape(chat(client, "ops_tang", "把 3 申请解锁，依据 RevLog:20261228-88"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "授权解锁 3"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "把 3 的 677619099 改成 88"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "重新锁单 3"), "ops_tang")
+    assert core_batch(client, 3)["status"] == "RELOCKED" and core_batch(client, 3)["qty"] == 358
+    assert_reply_shape(chat(client, "ops_tang", "3 的 Revision Log 终审通过"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "帮 3 核销要货单"), "ops_tang")
+
+    # --- Change Flow 3: Factory shortage -> Doc vessel check -> OTIF 5-step -> refit -> confirmed Ship Date delay D7 + RevLog (#4) ---
+    assert_reply_shape(chat(client, "ops_tang", "把 4 锁单"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "帮 4 核销要货单"), "ops_tang")
+    assert_reply_shape(chat(client, "factory_df", "4 缺料预计延期 7 天"), "factory_df")
+    assert_reply_shape(chat(client, "doc_gan", "4 已查无同周替代船期需评估分批或顺延"), "doc_gan")
+    assert_reply_shape(chat(client, "ops_tang", "诊断 4 延期风险"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "688696680 库存 90 件拆柜重算 4"), "ops_tang")
+    delay_rep = chat(client, "ops_tang", "确认 4 延期 7 天改船期")
+    assert_reply_shape(delay_rep, "ops_tang")
+    assert "2027-04-02" in delay_rep["assistant_message"]
+
+    # Verify official D7 workbook for #4 automatically fills Supplier Ship Date = 2027-04-02
+    d7_4 = client.get(CORE + "export/d7?batch_id=4", headers={"X-Role": "ops_tang"})
+    assert d7_4.status_code == 200
+    wb_d7 = openpyxl.load_workbook(BytesIO(d7_4.content), data_only=True)
+    d7_text = " ".join(str(v) for s in wb_d7.worksheets for r in s.iter_rows(values_only=True) for v in r if v is not None)
+    assert "Supplier Ship Date" in d7_text
+    assert_reply_shape(chat(client, "ops_tang", "登记 4 已提 Revision Log"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "4 的 Revision Log 终审通过"), "ops_tang")
+
+    # --- Change Flow 4: Buyer legacy CN Item error -> Buyer error email draft + parallel container packing unblock (#5) ---
+    assert any(ln["blocked"] for ln in core_batch(client, 5)["lines"])
+    mail_5 = chat(client, "ops_tang", "生成买手异常报错邮件并并行放行算柜")
+    assert_reply_shape(mail_5, "ops_tang")
+    assert "0120845009" in mail_5["assistant_message"]
+    assert not any(ln["blocked"] for ln in core_batch(client, 5)["lines"])
+    assert_reply_shape(chat(client, "ops_tang", "把 5 纳入规划"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "帮我算一下 5 的柜子"), "ops_tang")
+
+    # --- Change Flow 5: Partial PO cancellation inside consolidated 2-PO batch -> writeoff reversal + auto re-pack remaining PO (#6) ---
+    assert_reply_shape(chat(client, "ops_tang", "把 6 锁单"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "帮 6 核销要货单"), "ops_tang")
+    stg_c = chat(client, "ops_tang", "客户邮件通知取消 PO 0118817012")
+    assert_reply_shape(stg_c, "ops_tang")
+    assert core_batch(client, 6)["status"] == "LOCKED"
+    assert "确认取消 PO 0118817012" in stg_c["assistant_message"]
+
+    cfm_c = chat(client, "ops_tang", "确认取消 PO 0118817012")
+    assert_reply_shape(cfm_c, "ops_tang")
+    assert core_batch(client, 6)["status"] == "PLANNING" and core_batch(client, 6)["qty"] == 420
+    assert_reply_shape(chat(client, "ops_tang", "帮我算一下 6 的柜子"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "把 6 锁单"), "ops_tang")
+    assert_reply_shape(chat(client, "ops_tang", "帮 6 核销要货单"), "ops_tang")
+
+    # --- Change Flow 6: Walmart silent qty & ship-date change on locked Batch #2 -> 423 lock protection + dual-source diff ---
+    silent_xlsx = client.get(CORE + "export/silent_diff_orders?fmt=xlsx", headers={"X-Role": "ops_tang"})
+    assert silent_xlsx.status_code == 200
+    up_sil = ok(upload(client, "ops_tang", silent_xlsx.content, "3_客户静默改单比对测试_LineLevel.xlsx"))
+    assert up_sil["cards"][0]["card_type"] == "error"
+    assert any("423" in b for b in up_sil["cards"][0]["badges"])
+    assert core_batch(client, 2)["qty"] == 243  # Locked production untouched!
+
+    # --- Final Convergence: One single authoritative Final PO LIST reflects normal + all 6 change outcomes ---
+    po_all = ok(client.get(CORE + "feishu/po-list", headers={"X-Role": "ops_tang"}))
+    by_po = {}
+    for r in po_all["rows"]:
+        by_po.setdefault(r["po_nbr"], []).append(r)
+
+    assert all(r["po_status"] == "📦 已出运" for r in by_po["0112832593"] + by_po["0110672516"])
+    assert sum(r["qty_final"] for r in by_po["0130813953"]) == 358
+    assert all("RevLog系统终审已通过" in r["d7_revlog_status"] for r in by_po["0130813953"])
+    assert all(r["ship_date_final"] == "2027-04-02" and r["close_date"] == "2027-04-09" for r in by_po["0118817052"])
+    assert all(r["po_status"] == "🧮 算柜中" for r in by_po["0120845009"])
+    assert all(r["po_status"] == "❌ 已取消" and r["erp_order_no"] == "已冲回" for r in by_po["0118817012"])
+    assert all(r["po_status"] == "🏭 已下要货单" for r in by_po["0118816957"])
+
+
+

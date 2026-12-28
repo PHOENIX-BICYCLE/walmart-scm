@@ -143,7 +143,7 @@ def extract_batches(text: str, all_ids: set[int]) -> tuple[list[int], list[int]]
         r"(?:批次|batch)\s*[#:：]?\s*(\d{1,4})",
         r"#\s*(\d{1,4})(?!\d)",
         r"(?<![\dA-Za-z.])(\d{1,4})\s*号?\s*(?:批次|批(?!发|量|次))",
-        r"(?:锁单|锁定|解锁|批准|驳回|不同意|退回|取消|预约|诊断|登记|回填|核销|算一下|算下|帮我算|算柜|排柜|重算|导出|生成|查看|看看|提交|验货|控制塔|节点|柜子|核销单|补录|虚拟|要货单)\s*(?:一下|批次)?\s*[#:]?\s*(\d{1,4})(?![\d.])",
+        r"(?:锁单|锁定|解锁|批准|驳回|不同意|退回|取消|确认|顺延|预约|诊断|登记|回填|核销|算一下|算下|帮我算|算柜|排柜|重算|导出|生成|查看|看看|提交|验货|控制塔|节点|柜子|核销单|补录|虚拟|要货单)\s*(?:一下|批次)?\s*[#:]?\s*(\d{1,4})(?![\d.])",
         r"(?:审批|送审|审核)\s*(?:mini|锁单)?\s*[#:]?\s*(\d{1,4})(?![\d.])",
         r"(?:把|将|给|帮)\s*[#]?\s*(\d{1,4})(?![\d.])",
     ]
@@ -365,6 +365,10 @@ def extract_export_kind(text: str) -> str:
     low = text.lower()
     if "po list" in low or "polist" in low or "po_list" in low or "最终版" in text:
         return "po_list"
+    if "静默" in text and ("样表" in text or "测试" in text or "比对表" in text or "试跑" in text):
+        return "silent_diff_orders"
+    if ("变更" in text or "异常场景" in text) and ("试跑" in text or "样表" in text or "测试" in text):
+        return "change_orders"
     if "试跑" in text or "样表" in text or "测试样单" in text:
         return "sample_orders"
     if "异常" in text or "报错单" in text:
@@ -531,21 +535,31 @@ def classify_intent(text: str, ent: dict) -> str:
         return "solve"
 
     # ---- 5b. Manual §12.4/12.5 OTIF delay & shortage & vessel check -----
-    if not has("甩柜", "拍板") and has(
-        "缺料",
-        "物料延期",
-        "赶不上",
-        "来不及",
-        "替代船期",
-        "其他船期",
-        "保期船期",
-        "查船期",
-        "otif",
-        "延期风险",
-        "交期风险",
-        "要延期",
-        "想延期",
-        "走d7延期",
+    if not has("甩柜", "拍板") and (
+        has(
+            "缺料",
+            "物料延期",
+            "赶不上",
+            "来不及",
+            "替代船期",
+            "其他船期",
+            "保期船期",
+            "查船期",
+            "otif",
+            "延期风险",
+            "交期风险",
+            "要延期",
+            "想延期",
+            "走d7延期",
+            "改船期",
+            "确认延期",
+            "顺延船期",
+            "船期顺延",
+            "船期改到",
+            "船期改为",
+            "船期延后",
+        )
+        or (has("船期") and (ent.get("delay_days") or ent.get("new_ship_date")))
     ):
         return "otif_delay"
 
@@ -568,6 +582,11 @@ def classify_intent(text: str, ent: dict) -> str:
     if has("帮助", "你能做什么", "怎么用", "功能介绍", "hello", "你好", "hi") or low in ("help", "?", "？"):
         return "help"
     return "unknown"
+
+
+def extract_iso_date(text: str) -> str | None:
+    m = re.search(r"(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)", text)
+    return m.group(1) if m else None
 
 
 def parse(
@@ -593,6 +612,7 @@ def parse(
         "factory": extract_factory(text),
         "category": extract_category(text),
         "delay_days": extract_delay(text),
+        "new_ship_date": extract_iso_date(text),
         "port_fee": extract_port_fee(text),
         "inventory": extract_inventory(text),
         "result": extract_inspection_result(text),

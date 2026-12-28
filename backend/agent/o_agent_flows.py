@@ -585,12 +585,13 @@ def handle_cancel_po(turn, ent: dict, text: str, no_batch_fn) -> None:
     )
     target_bid = res["batch_id"]
     pos_txt = "、".join(res["cancelled_pos"])
+    confirm_cmd = f"确认取消 PO {po}" if po else f"确认取消批次 {target_bid}"
     if res["staged_only"]:
         summary_txt = (
             f"批次 #{target_bid}（PO {pos_txt}）当前处于**已锁单**状态：为防止误停产，O-Agent 已先登记「取消待确认预警」并提醒先通知工厂暂停排产准备；"
-            f"核认取消邮件无误后，请**业务运营**（或锁单审批人）直接说「确认取消批次 {target_bid}」完成正式取消与预测单冲回。"
+            f"核认取消邮件无误后，请**业务运营**直接说「{confirm_cmd}」完成正式取消与预测单冲回。"
         )
-        badge_state = "已锁单·待审批人确认取消"
+        badge_state = "已锁单·待确认取消"
     else:
         repack_txt = "同批次内仍有其他未取消 PO，批次已自动切回「规划中」以便**重新算柜拼柜**；" if res["needs_repack"] else "整批状态已更新为「❌ 已取消」；"
         summary_txt = (
@@ -601,10 +602,10 @@ def handle_cancel_po(turn, ent: dict, text: str, no_batch_fn) -> None:
 
     checklist_rows = [
         {"step": "1. 核认取消邮件通知", "result": res["reason"]},
-        {"step": "2. 工厂要货单暂停通知", "result": "待锁单审批人最终确认" if res["staged_only"] else "已标记暂停下厂"},
+        {"step": "2. 工厂要货单暂停通知", "result": "待业务运营最终确认" if res["staged_only"] else "已标记暂停下厂"},
         {"step": "3. 拼柜方案影响评估", "result": "同柜含其他PO，需重新算柜" if res["needs_repack"] else "整批取消，无需重拼"},
         {"step": "4. 预测单核销冲回", "result": f"已自动释放 {res['released_allocations']} 台核销额度"},
-        {"step": "5. 最终版 PO LIST 状态", "result": "待审批确认" if res["staged_only"] else "已更新为 ❌ 已取消"},
+        {"step": "5. 最终版 PO LIST 状态", "result": "待确认取消" if res["staged_only"] else "已更新为 ❌ 已取消"},
     ]
     tbl = C.table([("step", "手册取消五步检查项"), ("result", "联动处置结果")], checklist_rows)
     turn.cards.append(
@@ -627,14 +628,16 @@ def handle_cancel_po(turn, ent: dict, text: str, no_batch_fn) -> None:
     turn.ctx["batch_id"] = target_bid
     turn.assistant = summary_txt
     turn.tag = C.TAG_A2
-    if res["needs_repack"] and not res["staged_only"]:
-        turn.suggested = [f"帮我算一下 {target_bid} 的柜子", "输出最终版 PO LIST 对接飞书"]
+    if res["staged_only"]:
+        turn.suggested = [confirm_cmd, "看看所有批次"]
+    elif res["needs_repack"]:
+        turn.suggested = [f"帮我算一下 {target_bid} 的柜子", f"把 {target_bid} 锁单", "输出最终版 PO LIST 对接飞书"]
     else:
         turn.suggested = ["输出最终版 PO LIST 对接飞书", "看看今日 7 类超期预警"]
 
 
 def handle_otif_delay(turn, ent: dict, text: str, no_batch_fn) -> None:
-    """Reverse flow (Manual §12.4 & §12.5): OTIF-first 5-step delay check, shortage report, or vessel check."""
+    """Reverse flow (Manual §12.4 & §12.5): OTIF-first 5-step delay check, shortage report, vessel check, or confirmed Ship Date delay."""
     bid = ent.get("batch_id") or (ent.get("missing_batches") or [None])[0]
     if not bid and ent.get("po"):
         for b in turn.visible_batches():
@@ -651,10 +654,16 @@ def handle_otif_delay(turn, ent: dict, text: str, no_batch_fn) -> None:
         mode = "shortage"
     elif turn.role in DOC and any(w in low for w in ("船期", "替代", "保期")):
         mode = "vessel_check"
+    elif turn.role in (OPS, MINI) and (
+        ent.get("new_ship_date")
+        or any(w in low for w in ("确认延期", "改船期", "船期顺延", "顺延船期", "船期改到", "船期改为", "走d7延期"))
+        or ("确认" in low and "延期" in low)
+    ):
+        mode = "confirm_delay"
     else:
         mode = "diagnose"
 
-    delay_days = ent.get("delay_days") or 5
+    delay_days = ent.get("delay_days") or 7
     inv = ent.get("inventory") or None
     res = turn.tool(
         "po_list.otif_delay_workflow",
@@ -665,6 +674,7 @@ def handle_otif_delay(turn, ent: dict, text: str, no_batch_fn) -> None:
             bid,
             mode=mode,
             delay_days=delay_days,
+            new_ship_date=ent.get("new_ship_date"),
             inventory=inv,
             note=text,
         ),
@@ -680,21 +690,28 @@ def handle_otif_delay(turn, ent: dict, text: str, no_batch_fn) -> None:
         )
     elif mode == "vessel_check":
         summary_txt = f"已登记单证对批次 #{bid} 的**替代保期船期核查结论**，业务运营可据此决定保期发运、分批拆柜或走最后一步 D7 延期。"
+    elif mode == "confirm_delay":
+        summary_txt = (
+            f"已按手册 §12.4 第 5 步登记批次 #{bid} **确认延期改船期**：Ship Date 由 `{res['old_ship_date']}` 更新为 **`{res['new_ship_date']}`**，"
+            f"验货 Close Date 同步顺延至 **`{res['close_date']}`**！\n"
+            f"下一步请依次执行：① 说「生成 {bid} 的 D7 修订表」（已自动填入 `Supplier Ship Date = {res['new_ship_date']}`）发沃尔玛确认 → ② 在系统提 Revision Log 后说「登记 {bid} 已提 Revision Log」 → ③ 终审后说「{bid} 的 Revision Log 终审通过」。"
+        )
     else:
         summary_txt = (
             f"批次 #{bid} 交期诊断（**核心原则：一切为了 OTIF 达标，D7 延期是最后选择**，Close Date 红线：{res['close_date']}）："
-            "请按下方五步依次确认①工厂货好是否早于船期7天 → ②单证查是否有 on-time 其他船期 → ③能否协调赶货或分批拆柜 → 实在赶不上再出 D7 报锁单审批人并在系统提 Revision Log 等买手系统终审。"
+            f"请按下方五步依次确认①工厂货好是否早于船期7天 → ②单证查是否有 on-time 其他船期 → ③能否协调赶货或分批拆柜 → 实在赶不上再说「确认 {bid} 延期 {delay_days} 天改船期」出 D7 并在系统提 Revision Log 等终审。"
         )
 
     turn.cards.append(
         C.card(
-            "table",
-            f"OTIF 保交期五步处置 · 批次 #{bid}",
+            "receipt" if mode == "confirm_delay" else "table",
+            (f"船期延期已确认 · 批次 #{bid}（待D7+RevLog闭环）" if mode == "confirm_delay" else f"OTIF 保交期五步处置 · 批次 #{bid}"),
             summary_txt,
-            badges=["一切为了OTIF", f"批次 {bid}", f"Close Date {res['close_date']}"],
+            badges=["D7船期变更" if mode == "confirm_delay" else "一切为了OTIF", f"批次 {bid}", f"Close Date {res['close_date']}"],
             metrics=[
                 M("批次", bid),
-                M("原Ship Date", res["ship_date"]),
+                M("原Ship Date", res["old_ship_date"]),
+                M("执行Ship Date", res["new_ship_date"], tone="warning" if mode == "confirm_delay" else "normal"),
                 M("Close Date(+7天)", res["close_date"], tone="warning"),
                 M("单证查船期", "已核查" if res["vessel_checked"] else "待核查", tone="success" if res["vessel_checked"] else "warning"),
             ],
@@ -708,11 +725,13 @@ def handle_otif_delay(turn, ent: dict, text: str, no_batch_fn) -> None:
     turn.assistant = summary_txt
     turn.tag = C.TAG_A2
     if turn.role in FACT:
-        turn.suggested = [f"看看 {bid} 批次走到哪个节点了", f"回填 {bid} 实装数量"]
+        turn.suggested = [f"看看 {bid} 批次走到哪个节点了", f"回填 {bid} 实装按计划一致"]
     elif turn.role in DOC:
         turn.suggested = [f"{bid} 已查有替代保期船期可按时出运", "输出最终版 PO LIST 对接飞书"]
+    elif mode == "confirm_delay":
+        turn.suggested = [f"生成 {bid} 的 D7 修订表", f"登记 {bid} 已提 Revision Log", "输出最终版 PO LIST 对接飞书"]
     else:
-        turn.suggested = [f"新品延期 {delay_days} 天拆柜重算", f"生成 {bid} 的 D7 修订表", "输出最终版 PO LIST 对接飞书"]
+        turn.suggested = [f"把 {bid} 延期 {delay_days} 天拆柜重算", f"确认 {bid} 延期 {delay_days} 天改船期", f"生成 {bid} 的 D7 修订表"]
 
 
 def exception_download_action(role: str, snap_id: int | None = None) -> dict:
@@ -910,7 +929,7 @@ def handle_resolve_exceptions(turn, ent: dict, text: str) -> None:
 def sample_orders_download_action(role: str) -> dict:
     return A(
         "dl-clean-sample-orders",
-        "下载《正常无变更试跑订单 Line Level (.xlsx)》",
+        "下载①《正常无变更试跑订单 Line Level (.xlsx)》",
         "primary",
         "export",
         {
@@ -918,7 +937,41 @@ def sample_orders_download_action(role: str) -> dict:
             "batch_id": None,
             "fmt": "xlsx",
             "download_url": "/api/core/export/sample_orders?fmt=xlsx",
-            "filename": "正常无变更试跑订单_LineLevel_双品类无异常.xlsx",
+            "filename": "1_正常无变更试跑订单_LineLevel_双品类无异常.xlsx",
+        },
+        role=role,
+    )
+
+
+def change_orders_download_action(role: str) -> dict:
+    return A(
+        "dl-change-sample-orders",
+        "下载②《各类订单变更试跑订单 Line Level (.xlsx)》",
+        "secondary",
+        "export",
+        {
+            "kind": "change_orders",
+            "batch_id": None,
+            "fmt": "xlsx",
+            "download_url": "/api/core/export/change_orders?fmt=xlsx",
+            "filename": "2_各类订单变更试跑订单_LineLevel_全场景.xlsx",
+        },
+        role=role,
+    )
+
+
+def silent_diff_download_action(role: str) -> dict:
+    return A(
+        "dl-silent-diff-orders",
+        "下载③《客户静默改单423比对测试表 (.xlsx)》",
+        "secondary",
+        "export",
+        {
+            "kind": "silent_diff_orders",
+            "batch_id": None,
+            "fmt": "xlsx",
+            "download_url": "/api/core/export/silent_diff_orders?fmt=xlsx",
+            "filename": "3_客户静默改单比对测试_LineLevel.xlsx",
         },
         role=role,
     )
@@ -948,14 +1001,14 @@ def handle_reset_test_data(turn) -> None:
     summary_txt = (
         f"已完成**测试数据清空**（共清除 {cl['batches']} 个测试批次、{cl['po_lines']} 条测试订单行与 {cl['exceptions']} 条异常记录），"
         f"**全部基础主数据 100% 完整保留**（{pr['skus']} 款车型主数据、{pr['ports']} 个港口规则、{pr['demand_ledger_lines']} 条预测单底账、{pr['rcep_coo_entries']} 份印尼产地证底账均已就绪）！\n"
-        "现在系统处于干净的零订单待收单状态：请**业务运营**直接拖入沃尔玛 `Line Level` 订单表开始第 1 步收单（也可点击下方下载我们为你准备好的**双品类无异常标准试跑样表**，拖入后会自动生成 **批次 `#1` 丹凤自行车** 与 **批次 `#2` 悦驰锂电**，零异常走通全角色正常流程）。"
+        "下方已为你准备好 3 张标准试跑样表：①《正常无变更试跑订单》（生成 `#1`、`#2` 跑正常出运闭环）、②《各类订单变更试跑订单》（在不破坏 `#1`、`#2` 的同时新增 `#3`~`#6` 跑通全部变更流程）、③《客户静默改单比对测试表》（体验已锁单 `423` 防偷改保护）。"
     )
     turn.cards.append(
         C.card(
             "receipt",
             "测试数据已清空 · 基础主数据已完整保留",
             summary_txt,
-            badges=["测试订单已归零", "基础主数据100%保留", "可从零开始跑全流程"],
+            badges=["测试订单已归零", "基础主数据100%保留", "正常+变更双套样表就绪"],
             metrics=[
                 M("当前装柜批次", 0, "批", "success"),
                 M("保留车型主数据", pr["skus"], "款", "success"),
@@ -963,10 +1016,15 @@ def handle_reset_test_data(turn) -> None:
                 M("保留印尼产地证", pr["rcep_coo_entries"], "份", "success"),
             ],
             table_data=tbl,
-            actions=[sample_orders_download_action(role)],
+            actions=[
+                sample_orders_download_action(role),
+                change_orders_download_action(role),
+                silent_diff_download_action(role),
+            ],
         )
     )
     turn.assistant = summary_txt
     turn.tag = C.TAG_A2
-    turn.suggested = ["看看所有批次", "查看数据健康分", "查一下印尼产地证核销和缺口"]
+    turn.suggested = ["看看所有批次", "下载订单变更试跑样表", "查看数据健康分"]
+
 

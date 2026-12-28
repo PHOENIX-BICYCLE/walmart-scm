@@ -163,7 +163,13 @@ def _export_payload(kind: str, batch_id: int | None, fmt: str = "xlsx") -> dict:
         filename = f"EXCEPTION_TRIAGE_LIST_{batch_id or 'LATEST'}.{'csv' if fmt == 'csv' else 'xlsx'}"
     elif kind == "sample_orders":
         url = f"/api/core/export/sample_orders?fmt={fmt}"
-        filename = f"正常无变更试跑订单_LineLevel_双品类无异常.{'csv' if fmt == 'csv' else 'xlsx'}"
+        filename = f"1_正常无变更试跑订单_LineLevel_双品类无异常.{'csv' if fmt == 'csv' else 'xlsx'}"
+    elif kind == "change_orders":
+        url = f"/api/core/export/change_orders?fmt={fmt}"
+        filename = f"2_各类订单变更试跑订单_LineLevel_全场景.{'csv' if fmt == 'csv' else 'xlsx'}"
+    elif kind == "silent_diff_orders":
+        url = f"/api/core/export/silent_diff_orders?fmt={fmt}"
+        filename = f"3_客户静默改单比对测试_LineLevel.{'csv' if fmt == 'csv' else 'xlsx'}"
     else:
         url = "/api/core/export/customs?" + (
             f"batch_id={batch_id}&fmt={fmt}" if batch_id else f"fmt={fmt}"
@@ -794,7 +800,11 @@ def run_briefing(turn: Turn) -> None:
             summary += "管理层只读全局与机密摘要，可记录风险拍板，不直接修改生产明细。"
 
     briefing_actions = (
-        [OA.sample_orders_download_action(role)]
+        [
+            OA.sample_orders_download_action(role),
+            OA.change_orders_download_action(role),
+            OA.silent_diff_download_action(role),
+        ]
         if (not batches and role in (OPS, MINI))
         else []
     )
@@ -2803,8 +2813,8 @@ def _h_batch(turn: Turn, ent: dict) -> None:
 def _do_export(turn: Turn, payload: dict) -> None:
     role = turn.role
     kind = payload.get("kind") or payload.get("export_kind") or "return"
-    if kind not in ("d7", "customs", "return", "po_list", "exceptions", "sample_orders"):
-        raise HTTPException(422, "未知导出类型，仅支持 d7 / customs / return / po_list / exceptions / sample_orders")
+    if kind not in ("d7", "customs", "return", "po_list", "exceptions", "sample_orders", "change_orders", "silent_diff_orders"):
+        raise HTTPException(422, "未知导出类型")
     fmt = payload.get("fmt") or "xlsx"
     if fmt not in ("xlsx", "csv"):
         raise HTTPException(422, "导出格式仅支持 xlsx / csv")
@@ -2848,10 +2858,20 @@ def _do_export(turn: Turn, payload: dict) -> None:
         badges = ["异常报错单", fmt.upper(), "含买手英文话术"]
         btn = "下载异常分流与买手报错单"
     elif kind == "sample_orders":
-        title = "正常无变更试跑订单样表（Line Level）已生成"
+        title = "① 正常无变更试跑订单样表（Line Level）已生成"
         summary = f"已从真实车型主数据提取双品类零异常试跑订单（1 单丹凤自行车 PO 0112832593 共 317 台=1×40HQ + 1 单悦驰锂电 PO 0110672516 共 243 台=1×40HQ，{size_kb} KB），下载后直接拖回对话框即可开始全角色正常流程。"
-        badges = ["试跑样表", "双品类零异常", "原单整柜不改数"]
-        btn = "下载《正常无变更试跑订单 Line Level (.xlsx)》"
+        badges = ["试跑样表①", "双品类零异常", "原单整柜不改数"]
+        btn = "下载①《正常无变更试跑订单 Line Level (.xlsx)》"
+    elif kind == "change_orders":
+        title = "② 各类订单变更试跑订单样表（Line Level）已生成"
+        summary = f"已生成覆盖全部订单变更与反向异常场景的试跑订单表（{size_kb} KB）：在保留正常批次 #1、#2 不变的同时，新增 #3（算柜调数+D7驳回+RevLog双阶+423解锁重锁）、#4（工厂缺料+单证查船期+OTIF五步+确认延期改船期）、#5（买手下错旧CN号报错并行算柜）、#6（双PO拼柜取消其一冲回核销并重算柜）。"
+        badges = ["试跑样表②", "覆盖全变更场景", "不破坏#1/#2正常单"]
+        btn = "下载②《各类订单变更试跑订单 Line Level (.xlsx)》"
+    elif kind == "silent_diff_orders":
+        title = "③ 客户静默改单 423 比对测试表（Line Level）已生成"
+        summary = f"已生成模拟沃尔玛未发通知静默修改已锁单批次 #2 数量与船期的测试表（{size_kb} KB），拖入后可直观验证 423 生产锁版拦截与 C 级静默变更提醒。"
+        badges = ["试跑样表③", "423锁版防偷改", "双源比对测试"]
+        btn = "下载③《客户静默改单423比对测试表 (.xlsx)》"
     else:
         scope = f"批次 {batch_id}" if batch_id else "全部可见批次"
         title = f"报关清单已生成 · {scope}"
@@ -2874,7 +2894,9 @@ def _do_export(turn: Turn, payload: dict) -> None:
         "customs": "报关清单",
         "po_list": "最终版 PO LIST",
         "exceptions": "异常分流与买手报错单",
-        "sample_orders": "正常流程试跑订单样表",
+        "sample_orders": "正常流程试跑样表①",
+        "change_orders": "各类订单变更试跑样表②",
+        "silent_diff_orders": "静默改单423测试样表③",
     }
     card = C.card(
         "receipt",
@@ -2889,9 +2911,10 @@ def _do_export(turn: Turn, payload: dict) -> None:
     turn.drawer = C.detail_drawer(title, detail_tbl)
     turn.assistant = summary
     turn.tag = C.TAG_A2
-    if batch_id and kind not in ("exceptions", "sample_orders"):
+    non_batch_kinds = ("exceptions", "sample_orders", "change_orders", "silent_diff_orders")
+    if batch_id and kind not in non_batch_kinds:
         turn.ctx["batch_id"] = batch_id
-    turn.suggested = _next_prompts(role, batch_id) if (batch_id and kind not in ("exceptions", "sample_orders")) else C.suggested_for(role)[:4]
+    turn.suggested = _next_prompts(role, batch_id) if (batch_id and kind not in non_batch_kinds) else C.suggested_for(role)[:4]
 
 
 def _h_export(turn: Turn, ent: dict, forced_kind: str | None) -> None:
@@ -2900,8 +2923,8 @@ def _h_export(turn: Turn, ent: dict, forced_kind: str | None) -> None:
     if kind == "po_list":
         OA.handle_po_list(turn, ent, text)
         return
-    if kind == "sample_orders":
-        _do_export(turn, {"kind": "sample_orders", "batch_id": None, "fmt": "xlsx"})
+    if kind in ("sample_orders", "change_orders", "silent_diff_orders"):
+        _do_export(turn, {"kind": kind, "batch_id": None, "fmt": "xlsx"})
         return
     if kind == "exceptions":
         _do_export(turn, {"kind": "exceptions", "batch_id": _int_or_none(turn.ctx.get("last_snapshot_id")), "fmt": "xlsx"})

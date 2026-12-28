@@ -203,18 +203,23 @@ def _resolve_d7_revlog_status(
     form_name = "D9" if market == "CA" else "D7"
     approver_name = "加区锁单审批人" if market == "CA" else "锁单审批人"
     actions = [e.get("action") for e in batch_events]
-    rev_ev = [a for a in actions if a in ("revlog_submit", "revlog_approve")]
+    last_mut_idx = -1
+    for idx, act in enumerate(actions):
+        if act in ("shipdate_delayed", "reject", "edit", "relock"):
+            last_mut_idx = idx
+    tail_actions = actions[last_mut_idx + 1 :]
+    rev_ev = [a for a in tail_actions if a in ("revlog_submit", "revlog_approve")]
     if rev_ev:
         if rev_ev[-1] == "revlog_approve":
             return "✅ RevLog系统终审已通过"
         return "📝 已提RevLog待系统终审"
-    if (po, sku) in rev_confirmed:
+    if (po, sku) in rev_confirmed and last_mut_idx < 0:
         return "✅ RevLog系统终审已通过"
     if batch_status == "CHANGE_REQUESTED":
         return f"锁后申请变更中({form_name})"
     if batch_status == "UNLOCKED":
         return "已解锁调整中·待重锁"
-    if "reject" in actions and batch_status == "PLANNING":
+    if "reject" in tail_actions or ("reject" in actions and batch_status == "PLANNING"):
         return f"{approver_name}驳回{form_name}·待重调重提"
     needs_revision = qty_delta != 0 or ship_changed
     if not needs_revision:
@@ -820,6 +825,10 @@ def record_revlog_stage(db, role: str, batch_id: int, step: str, ref: str = "") 
     clean_ref = (ref or f"RevLog:{b.id}-v{b.version}").strip()[:80]
     action_name = "revlog_submit" if step == "submit" else "revlog_approve"
     if step == "approve":
+        delayed_ship = None
+        for ev in db.query(Event).filter_by(batch_id=b.id).order_by(Event.id):
+            if (ev.data or {}).get("new_ship_date"):
+                delayed_ship = str((ev.data or {})["new_ship_date"])
         for ln in b.lines:
             po_obj = db.get(PoLine, ln["line_id"])
             orig_q = po_obj.qty_original if po_obj else ln["qty"]
@@ -832,6 +841,20 @@ def record_revlog_stage(db, role: str, batch_id: int, step: str, ref: str = "") 
                             "sku": ln["sku"],
                             "field": "qty",
                             "value": ln["qty"],
+                            "confidence": "A",
+                            "ref": clean_ref,
+                        },
+                    )
+                )
+            if delayed_ship and (not po_obj or str(po_obj.ship_date_latest) != delayed_ship):
+                db.add(
+                    Revision(
+                        batch_id=b.id,
+                        data={
+                            "po": ln["po"],
+                            "sku": ln["sku"],
+                            "field": "ship_date",
+                            "value": delayed_ship,
                             "confidence": "A",
                             "ref": clean_ref,
                         },
@@ -992,14 +1015,17 @@ def otif_delay_workflow(
     batch_id: int,
     mode: str = "diagnose",
     delay_days: int = 0,
+    new_ship_date: str | None = None,
     inventory: dict[str, int] | None = None,
     note: str = "",
 ) -> dict:
-    """Manual §12.4 & §12.5: OTIF-first 5-step delay guard, factory shortage alert, and doc vessel check."""
+    """Manual §12.4 & §12.5: OTIF-first 5-step delay guard, factory shortage alert, doc vessel check, and last-resort Ship Date postponement."""
     if mode == "shortage":
         require(role, *FACT, OPS)
     elif mode == "vessel_check":
         require(role, *DOC, OPS)
+    elif mode == "confirm_delay":
+        require(role, OPS, MINI)
     else:
         require(role, OPS, MINI, BOSS, *DOC)
 
@@ -1011,6 +1037,7 @@ def otif_delay_workflow(
     fac_role = "丹凤工厂" if b.factory == "DF" else "悦驰工厂"
 
     feishu_event = None
+    confirmed_new_ship = None
     if mode == "shortage":
         feishu_event = emit(
             db,
@@ -1031,17 +1058,44 @@ def otif_delay_workflow(
             note=note[:160] or "单证已核查替代船期",
         )
         db.commit()
+    elif mode == "confirm_delay":
+        target_dt = _parse_date(new_ship_date) if new_ship_date else None
+        if target_dt is None:
+            step_days = delay_days if delay_days > 0 else 7
+            if not ship_dt:
+                raise HTTPException(422, "当前批次缺少原始船期，请明确指定新船期（如 2027-04-02）")
+            target_dt = ship_dt + dt.timedelta(days=step_days)
+        actual_days = (target_dt - ship_dt).days if ship_dt else delay_days
+        confirmed_new_ship = target_dt.isoformat()
+        close_dt = (target_dt + dt.timedelta(days=7)).isoformat()
+        feishu_event = emit(
+            db,
+            b,
+            role,
+            "shipdate_delayed",
+            old_ship_date=s["ship_date"],
+            new_ship_date=confirmed_new_ship,
+            delay_days=actual_days,
+            close_date=close_dt,
+            note=note[:160] or f"OTIF五步排查后确认延期至 {confirmed_new_ship}",
+        )
+        db.commit()
 
     evs = [e.data or {} for e in db.query(Event).filter_by(batch_id=b.id).order_by(Event.id)]
     vessel_checked = next((e.get("note") for e in reversed(evs) if e.get("action") == "vessel_check"), None)
     shortage_ev = next((e for e in reversed(evs) if e.get("action") == "shortage_alert"), None)
+    delay_ev = next((e for e in reversed(evs) if e.get("action") == "shipdate_delayed"), None)
+    effective_ship = (delay_ev.get("new_ship_date") if delay_ev else None) or s["ship_date"]
+    eff_dt = _parse_date(effective_ship)
+    if eff_dt:
+        close_dt = (eff_dt + dt.timedelta(days=7)).isoformat()
 
     steps = [
         {
             "step": "1. 核对风险与Close Date红线",
             "owner": "业务运营",
-            "status": "已识别" if shortage_ev or delay_days else "核对中",
-            "detail": f"当前 Ship Date {s['ship_date']}，验货 Close Date {close_dt}（逾期 PO 失效无法验货）",
+            "status": "已识别" if shortage_ev or delay_days or delay_ev else "核对中",
+            "detail": f"原 Ship Date {s['ship_date']}，当前执行船期 {effective_ship}，验货 Close Date {close_dt}",
         },
         {
             "step": "2. 确认工厂最新货好与ETD",
@@ -1059,18 +1113,20 @@ def otif_delay_workflow(
             "step": "4. 协调工厂赶货或分批拆柜保期",
             "owner": f"业务运营 + {fac_role}",
             "status": "可拆柜试算",
-            "detail": f"优先将现有可用库存先拼柜出运保 OTIF，缺口部分单独评估（可说「{b.id} 延期 {delay_days or 5} 天拆柜重算」）",
+            "detail": f"优先将现有可用库存先拼柜出运保 OTIF，缺口部分单独评估（可说「{b.id} 延期 {delay_days or 7} 天拆柜重算」）",
         },
         {
             "step": "5. 最后选择才走 D7 + RevLog 延期",
-            "owner": "业务运营 → 锁单审批人 → 系统终审",
-            "status": "兜底方案",
-            "detail": "确认无法赶上后：出 D7 报锁单审批人 → 系统提 Revision Log 等终审 → 重调拼柜并更新 PO LIST",
+            "owner": "业务运营 → 系统终审",
+            "status": f"已确认新船期 {effective_ship}·待D7+RevLog闭环" if delay_ev else "兜底方案",
+            "detail": "确认无法赶上后：出 D7 邮件报沃尔玛 → 系统提 Revision Log 等终审 → 更新最终版 PO LIST",
         },
     ]
     return {
         **s,
         "mode": mode,
+        "old_ship_date": s["ship_date"],
+        "new_ship_date": confirmed_new_ship or effective_ship,
         "close_date": close_dt,
         "vessel_checked": vessel_checked,
         "shortage_reported": bool(shortage_ev),
@@ -1102,6 +1158,7 @@ def _latest_snapshot_id(db, snapshot_id: int | None = None) -> int:
 
 def _recompute_unlocked_batch_blocks(db) -> int:
     """Recompute line['blocked'] and unit_cbm on all non-FROZEN batches after exception triage/fix."""
+    db.flush()
     open_block_lines = {
         x.po_line_id
         for x in db.query(PoException).filter_by(severity="BLOCK", disposition="OPEN")
@@ -1619,4 +1676,128 @@ def export_clean_sample_line_level_bytes(
     buf = BytesIO()
     wb.save(buf)
     return buf.getvalue()
+
+
+def export_change_sample_line_level_bytes(
+    db, role: str, variant: str = "changes", fmt: str = "xlsx"
+) -> bytes:
+    """Generate Walmart Line Level sample workbooks for all order-change scenarios:
+    - variant='changes': cumulative open-PO sheet keeping #1 & #2 intact while adding #3, #4, #5, #6:
+        * Batch #3 (YC EBIKE PO 0130813953, 356 pcs / 136.64 CBM -> container packing qty change + D7 reject/resubmit + RevLog dual-stage + 423 unlock/relock)
+        * Batch #4 (DF BIKE PO 0118817052, 256 pcs / 58.75 CBM -> factory shortage + doc vessel check + OTIF 5-step + refit + Ship Date postponement D7/RevLog)
+        * Batch #5 (YC EBIKE PO 0120845009, legacy CN item 672194864 -> buyer error email draft & parallel container packing)
+        * Batch #6 (DF BIKE consolidated 2-PO batch: PO 0118816957 + PO 0118817012 -> single-PO cancellation + forecast writeoff reversal + auto re-pack remaining PO)
+    - variant='silent_diff': simulates Walmart silently modifying already-locked Batch #2 (PO 0110672516 qty 84->70 & ship_date jump 03/15->03/29) to demonstrate 423 lock protection & dual-source Revision Log diff.
+    """
+    require(role, OPS, MINI, BOSS)
+    headers = [
+        "Department Number",
+        "PO Nbr",
+        "PO Create Date (MM/DD/YYYY)",
+        "PO Type",
+        "Lead Time",
+        "PO Line Number",
+        "Item Number",
+        "Vendor Stock #",
+        "Product Description",
+        "Supplier Name",
+        "Buyer Name",
+        "PO Item Quantity",
+        "Season",
+        "Factory",
+        "Destination Port",
+        "Origin Country",
+        "Destination Country",
+        "Original Vendor Ship Date (MM/DD/YYYY)",
+        "Vendor Ship Date (MM/DD/YYYY)",
+        "In Store Date (Original) (MM/DD/YYYY)",
+        "In Store Date (MM/DD/YYYY)",
+    ]
+    b2_qty1 = 70 if variant == "silent_diff" else 84
+    b2_ship = "03/29/2027" if variant == "silent_diff" else "03/15/2027"
+    specs = [
+        # Normal Batch #1 (DF BIKE PO 0112832593 - kept intact in cumulative Line Level)
+        ("7", "0112832593", "12/28/2026", "40", 60, "1", "677770287", "23HY7003PHL", "700C OZT GRAVEL FLAT BAR LG", 50, "SPRING 2025", "DANFENG", "ELWOOD STORAGE", "ID", "US", "03/15/2027", "03/15/2027", "04/22/2027", "04/22/2027"),
+        ("7", "0112832593", "12/28/2026", "40", 60, "2", "677770290", "23HY7001PH", "700C OZARK TRIAL FLAT BAR GRAVEL BIKE", 183, "SPRING 2025", "DANFENG", "ELWOOD STORAGE", "ID", "US", "03/15/2027", "03/15/2027", "04/22/2027", "04/22/2027"),
+        ("7", "0112832593", "12/28/2026", "40", 60, "3", "677791082", "22AMG7002WD", "700C OZT GRAVEL MD", 84, "SPRING 2025", "DANFENG", "ELWOOD STORAGE", "ID", "US", "03/15/2027", "03/15/2027", "04/22/2027", "04/22/2027"),
+        # Normal Batch #2 (YC EBIKE PO 0110672516 - intact in 'changes', silently modified in 'silent_diff')
+        ("7", "0110672516", "12/28/2026", "40", 60, "1", "677619099", "23CF2001YD", "20IN CC FOLDING E-BIKE", b2_qty1, "SPRING 2025", "YUECHI", "STATESBORO-STORAGE", "ID", "US", "03/15/2027", b2_ship, "05/15/2027", "05/15/2027"),
+        ("7", "0110672516", "12/28/2026", "40", 60, "2", "677619100", "22CB2702YD", "27.5M CC E-STEP THRU", 100, "SPRING 2025", "YUECHI", "STATESBORO-STORAGE", "ID", "US", "03/15/2027", b2_ship, "05/15/2027", "05/15/2027"),
+        ("7", "0110672516", "12/28/2026", "40", 60, "3", "677619101", "22MB2702YD", "27.5M CC E-COMMUTER", 59, "SPRING 2025", "YUECHI", "STATESBORO-STORAGE", "ID", "US", "03/15/2027", b2_ship, "05/15/2027", "05/15/2027"),
+        # Change Batch #3: YC EBIKE PO 0130813953 (356 pcs / 136.64 CBM -> +5 pcs to fill 2x40HQ, D7 + RevLog + 423 unlock/relock)
+        ("7", "0130813953", "12/28/2026", "40", 60, "1", "677619099", "23CF2001YD", "20IN CC FOLDING E-BIKE", 86, "SPRING 2025", "YUECHI", "HOUSTON-STORAGE", "ID", "US", "03/22/2027", "03/22/2027", "05/20/2027", "05/20/2027"),
+        ("7", "0130813953", "12/28/2026", "40", 60, "2", "677619100", "22CB2702YD", "27.5M CC E-STEP THRU", 64, "SPRING 2025", "YUECHI", "HOUSTON-STORAGE", "ID", "US", "03/22/2027", "03/22/2027", "05/20/2027", "05/20/2027"),
+        ("7", "0130813953", "12/28/2026", "40", 60, "3", "677766873", "23FR2602YD", "26IN OZT FAT E-BIKE", 206, "SPRING 2025", "YUECHI", "HOUSTON-STORAGE", "ID", "US", "03/22/2027", "03/22/2027", "05/20/2027", "05/20/2027"),
+        # Change Batch #4: DF BIKE PO 0118817052 (256 pcs -> factory shortage + doc vessel check + OTIF 5-step + Ship Date delay)
+        ("7", "0118817052", "12/28/2026", "40", 60, "1", "688696680", "24OZM2703PH", "27.5 OZT RIDGE MTB M", 128, "SPRING 2025", "DANFENG", "MOBILE-STORAGE", "ID", "US", "03/26/2027", "03/26/2027", "05/17/2027", "05/17/2027"),
+        ("7", "0118817052", "12/28/2026", "40", 60, "2", "688696678", "24OZL2703PH", "27.5 OZT RIDGE MTB L", 128, "SPRING 2025", "DANFENG", "MOBILE-STORAGE", "ID", "US", "03/26/2027", "03/26/2027", "05/17/2027", "05/17/2027"),
+        # Change Batch #5: YC EBIKE PO 0120845009 (legacy CN item 672194864 -> ORIGIN_MISMATCH buyer error email + parallel packing)
+        ("7", "0120845009", "12/28/2026", "40", 60, "1", "672194864", "23CC2001YD", "20IN CONCORD STEP THRU E-BIKE", 195, "SPRING 2025", "YUECHI", "ELWOOD STORAGE", "CN", "US", "03/28/2027", "03/28/2027", "05/22/2027", "05/22/2027"),
+        # Change Batch #6: DF BIKE Consolidated 2-PO Batch (PO 0118816957 + PO 0118817012 -> cancel 0118817012, reverse writeoff, re-pack 0118816957)
+        ("7", "0118816957", "12/28/2026", "40", 60, "1", "688696652", "26OZ2001LB", "20IN OZT KIDS MTB BLUE", 210, "SPRING 2026", "DANFENG", "RIDGEVILLE-STORAGE", "ID", "US", "04/02/2027", "04/02/2027", "05/28/2027", "05/28/2027"),
+        ("7", "0118816957", "12/28/2026", "40", 60, "2", "688696653", "26OZ2002LB", "20IN OZT KIDS MTB GREEN", 210, "SPRING 2026", "DANFENG", "RIDGEVILLE-STORAGE", "ID", "US", "04/02/2027", "04/02/2027", "05/28/2027", "05/28/2027"),
+        ("7", "0118817012", "12/28/2026", "40", 60, "1", "688696658", "26OZ2402LB", "24IN OZT YOUTH MTB GREY", 160, "SPRING 2026", "DANFENG", "RIDGEVILLE-STORAGE", "ID", "US", "04/02/2027", "04/02/2027", "05/28/2027", "05/28/2027"),
+        ("7", "0118817012", "12/28/2026", "40", 60, "2", "688696661", "26OZ2401LB", "24IN OZT YOUTH MTB RED", 160, "SPRING 2026", "DANFENG", "RIDGEVILLE-STORAGE", "ID", "US", "04/02/2027", "04/02/2027", "05/28/2027", "05/28/2027"),
+    ]
+    rows = []
+    for dept, po, cdt, ptype, lt, lno, item, vs, desc, qty, season, fac, port, coo, dcountry, sdt_orig, sdt_lat, isdt_orig, isdt_lat in specs:
+        sm = (
+            db.query(SkuMaster)
+            .filter(
+                (SkuMaster.primary_item_number == item)
+                | (SkuMaster.cn_item_number == item)
+            )
+            .first()
+        )
+        rows.append(
+            [
+                dept,
+                po,
+                cdt,
+                ptype,
+                lt,
+                lno,
+                item,
+                sm.vendor_stock_nbr if (sm and sm.vendor_stock_nbr) else vs,
+                sm.description if (sm and sm.description) else desc,
+                "SHANGHAI PHOENIX IMP.& EXP.CO, LTD",
+                "MINI",
+                qty,
+                season,
+                fac,
+                port,
+                coo,
+                dcountry,
+                sdt_orig,
+                sdt_lat,
+                isdt_orig,
+                isdt_lat,
+            ]
+        )
+
+    if fmt == "csv":
+        s = StringIO()
+        w = csv.writer(s)
+        w.writerow(headers)
+        w.writerows(rows)
+        return s.getvalue().encode("utf-8-sig")
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Line Level"
+    hdr_fill = PatternFill("solid", fgColor="7C2D12" if variant == "silent_diff" else "1E3A8A")
+    hdr_font = Font(color="FFFFFF", bold=True)
+    ws.append(headers)
+    for cell in ws[1]:
+        cell.fill = hdr_fill
+        cell.font = hdr_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    for r in rows:
+        ws.append(r)
+    for idx in range(1, len(headers) + 1):
+        ws.column_dimensions[get_column_letter(idx)].width = 20
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
 

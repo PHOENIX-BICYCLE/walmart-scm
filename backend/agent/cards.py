@@ -62,6 +62,7 @@ EVENT_ACTION_CN = {
     "cancel_po": "PO已取消并冲回",
     "shortage_alert": "工厂上报缺料/交期预警",
     "vessel_check": "单证核查替代船期",
+    "shipdate_delayed": "确认延期改船期",
     "po_list_sync": "最终版PO LIST同步飞书",
     "writeoff": "要货单核销",
     "virtual": "补录虚拟要货单",
