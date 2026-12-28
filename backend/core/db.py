@@ -38,6 +38,8 @@ if _is_sqlite:
     def _set_sqlite_pragma(dbapi_conn, _connection_record):
         cur = dbapi_conn.cursor()
         cur.execute("PRAGMA journal_mode=WAL;")
+        cur.execute("PRAGMA busy_timeout=30000;")
+        cur.execute("PRAGMA synchronous=NORMAL;")
         cur.execute("PRAGMA foreign_keys=ON;")
         cur.close()
 

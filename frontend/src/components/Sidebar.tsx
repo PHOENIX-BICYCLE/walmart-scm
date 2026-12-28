@@ -19,8 +19,10 @@ interface SidebarProps {
   activeSessionId: string;
   health: HealthStatus | null;
   healthOnline: boolean;
+  lanAuthLocked?: boolean;
   onToggleCollapse: () => void;
   onRoleChange: (role: Role) => void;
+  onLogoutLanRole?: () => void;
   onNewChat: () => void;
   onSelectSession: (sessionId: string) => void;
   onOpenSettings: () => void;
@@ -53,8 +55,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
   activeSessionId,
   health,
   healthOnline,
+  lanAuthLocked = false,
   onToggleCollapse,
   onRoleChange,
+  onLogoutLanRole,
   onNewChat,
   onSelectSession,
   onOpenSettings,
@@ -99,71 +103,106 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </button>
       </div>
 
-      {/* Role switcher */}
+      {/* Role identity / switcher */}
       <div className="role-switcher-wrap">
-        <div className="sidebar-section-label">当前岗位身份（严格按角色隔离权限）</div>
-        <button
-          type="button"
-          id="btn-role-switcher"
-          className={`role-trigger ${roleMenuOpen ? 'is-open' : ''}`}
-          onClick={() => setRoleMenuOpen((v) => !v)}
-        >
-          <span
-            className="role-avatar"
-            style={{ backgroundColor: currentRole.accent }}
-          >
-            {currentRole.avatar}
-          </span>
-          <div className="role-trigger-info">
-            <div className="role-trigger-name">
-              <strong>{currentRole.name}</strong>
+        <div className="sidebar-section-label">
+          {lanAuthLocked ? '已绑定岗位身份（内网权限锁定）' : '当前岗位身份（严格按角色隔离权限）'}
+        </div>
+        {lanAuthLocked ? (
+          <div className="role-trigger is-locked" id="locked-role-card">
+            <span
+              className="role-avatar"
+              style={{ backgroundColor: currentRole.accent }}
+            >
+              {currentRole.avatar}
+            </span>
+            <div className="role-trigger-info">
+              <div className="role-trigger-name">
+                <strong>{currentRole.name}</strong>
+              </div>
+              <div className="role-trigger-tag">
+                <Shield size={11} />
+                <span>{currentRole.tag}</span>
+              </div>
             </div>
-            <div className="role-trigger-tag">
-              <Shield size={11} />
-              <span>{currentRole.tag}</span>
-            </div>
+            {onLogoutLanRole && (
+              <button
+                type="button"
+                id="btn-logout-lan-role"
+                className="lan-logout-btn"
+                onClick={onLogoutLanRole}
+                title="退出当前岗位口令，切换其他授权岗位"
+              >
+                退出
+              </button>
+            )}
           </div>
-          <ChevronDown
-            size={15}
-            className={`role-chevron ${roleMenuOpen ? 'is-rotated' : ''}`}
-          />
-        </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              id="btn-role-switcher"
+              className={`role-trigger ${roleMenuOpen ? 'is-open' : ''}`}
+              onClick={() => setRoleMenuOpen((v) => !v)}
+            >
+              <span
+                className="role-avatar"
+                style={{ backgroundColor: currentRole.accent }}
+              >
+                {currentRole.avatar}
+              </span>
+              <div className="role-trigger-info">
+                <div className="role-trigger-name">
+                  <strong>{currentRole.name}</strong>
+                </div>
+                <div className="role-trigger-tag">
+                  <Shield size={11} />
+                  <span>{currentRole.tag}</span>
+                </div>
+              </div>
+              <ChevronDown
+                size={15}
+                className={`role-chevron ${roleMenuOpen ? 'is-rotated' : ''}`}
+              />
+            </button>
 
-        {roleMenuOpen && (
-          <div className="role-dropdown" role="listbox" aria-label="切换角色">
-            {ROLES.map((item) => {
-              const active = item.role === role;
-              return (
-                <button
-                  key={item.role}
-                  type="button"
-                  id={`role-opt-${item.role}`}
-                  role="option"
-                  aria-selected={active}
-                  className={`role-option ${active ? 'is-active' : ''}`}
-                  onClick={() => {
-                    setRoleMenuOpen(false);
-                    if (item.role !== role) {
-                      onRoleChange(item.role);
-                    }
-                  }}
-                >
-                  <span
-                    className="role-avatar small"
-                    style={{ backgroundColor: item.accent }}
-                  >
-                    {item.avatar}
-                  </span>
-                  <div className="role-option-text">
-                    <div className="role-option-top">
-                      <strong>{item.name}</strong>
-                    </div>
-                    <div className="role-option-desc">{item.tag}</div>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
+            {roleMenuOpen && (
+              <div className="role-dropdown" role="listbox" aria-label="切换角色">
+                {ROLES.map((item) => {
+                  const active = item.role === role;
+                  return (
+                    <button
+                      key={item.role}
+                      type="button"
+                      id={`role-opt-${item.role}`}
+                      role="option"
+                      aria-selected={active}
+                      className={`role-option ${active ? 'is-active' : ''}`}
+                      onClick={() => {
+                        setRoleMenuOpen(false);
+                        if (item.role !== role) {
+                          onRoleChange(item.role);
+                        }
+                      }}
+                    >
+                      <span
+                        className="role-avatar small"
+                        style={{ backgroundColor: item.accent }}
+                      >
+                        {item.avatar}
+                      </span>
+                      <div className="role-option-text">
+                        <div className="role-option-top">
+                          <strong>{item.name}</strong>
+                        </div>
+                        <div className="role-option-desc">{item.tag}</div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </>
         )}
 
         {/* Zero-learning-cost Role Duty & Permission Card */}

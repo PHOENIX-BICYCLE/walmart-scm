@@ -21,6 +21,8 @@ frontend/.vite/
 *.sqlite
 *.sqlite3
 backend/data/*.db*
+backend/data/lan_role_codes*.json
+backend/data/*口令*.txt
 backend/data/uploads/
 uploads/
 *.log

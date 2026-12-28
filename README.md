@@ -4,15 +4,16 @@
 
 ---
 
-## 一、10 秒一键启动与关闭
+## 一、本机作为内网服务器 · 10 秒开放给同事使用
 
 | 操作 | 方式 | 说明 |
 |---|---|---|
-| **启动系统** | 双击 `start.bat` | 默认监听 `0.0.0.0:8098`（同时支持本机与局域网同事访问）。首次启动初始化 16 份基线表格约需 10 秒，就绪后自动弹出浏览器。 |
-| **本机访问** | `http://127.0.0.1:8098` | 终端同步显示局域网访问地址，内网同事可直接打开对话界面。 |
-| **安全停止** | 双击 `stop.bat` | 仅安全停止 `8098` 端口服务，不影响其他端口与项目。 |
+| **首次放行防火墙（仅需 1 次）** | 双击 `open_lan_firewall.bat` | 自动申请管理员权限并放行 Windows 专用/公司内网 `TCP 8098` 端口（公用 Wi-Fi 仍受保护），避免同事电脑连不上你本机 IP。 |
+| **内网正式启动（带 7 岗位口令隔离）** | 双击 `start_lan.bat` | **推荐多人内网使用**：自动开启 `PHOENIX_LAN_AUTH=1`，为 7 个岗位生成独立 6 位口令并输出 `backend/data/内网岗位链接与口令分发单.txt`（已加入 `.gitignore` 不上传 Git）；同事打开专属链接输一次口令即绑定岗位，**无法跨岗位越权切换**。 |
+| **单人本地演示启动** | 双击 `start.bat` | 免口令快速体验模式，可在左上角自由切换 7 个角色视角测试流程。 |
+| **安全停止服务** | 双击 `stop.bat` | 仅安全停止 `8098` 端口的 `O-Agent` 服务，不影响本机其他程序。 |
 
-> **拉取更新提示**：仓库未提交 `frontend/node_modules` 与 `frontend/dist`，`git pull` 后请先在 `frontend` 目录执行 `npm install && npm run build`（或直接双击 `start.bat` 自动构建；Python 依赖通过 `pip install -r backend/requirements.txt` 安装）。
+> **拉取更新提示**：仓库未提交 `frontend/node_modules` 与 `frontend/dist`；`git pull` 后直接双击 `start_lan.bat`（或 `start.bat`）即可自动检测前端更新并完成构建启动（首次部署请确保已执行 `pip install -r backend/requirements.txt`）。
 
 ---
 

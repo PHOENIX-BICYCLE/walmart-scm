@@ -2,25 +2,32 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
   FileSpreadsheet,
+  KeyRound,
   Loader2,
   MessageSquareText,
   PanelLeftOpen,
   Paperclip,
   RefreshCw,
   Send,
+  ShieldCheck,
   Sparkles,
   Upload,
 } from 'lucide-react';
 import {
   ApiError,
+  clearStoredLanAuth,
   downloadWithRole,
+  getAuthStatus,
   getBriefing,
   getHealth,
   getSessionDetail,
   getSessions,
+  getStoredLanAuth,
   sendAction,
   sendChat,
+  setStoredLanAuth,
   uploadFile,
+  verifyLanRole,
 } from './api';
 import { DecisionCardView } from './components/DecisionCardView';
 import { LlmConfigModal } from './components/LlmConfigModal';
@@ -30,6 +37,7 @@ import {
   formatAgentDisplayName,
   formatBatchStatus,
   ROLE_MAP,
+  ROLES,
 } from './types';
 import type {
   Action,
@@ -46,6 +54,23 @@ type ToastItem = {
   tone: 'info' | 'success' | 'error';
   text: string;
 };
+
+function resolveInitialRole(): Role {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const qRole = (params.get('role') || '').trim() as Role;
+    if (qRole && qRole in ROLE_MAP) {
+      return qRole;
+    }
+  } catch {
+    // ignore URL parse failure
+  }
+  const stored = getStoredLanAuth();
+  if (stored && stored.role in ROLE_MAP) {
+    return stored.role;
+  }
+  return 'ops_tang';
+}
 
 function getAgentBadgeClass(tag: string): string {
   if (tag.includes('Agent 1') || tag.includes('机密预测')) return 'tag-agent1';
@@ -77,8 +102,17 @@ function findDownloadUrlInReply(reply: Reply): string | null {
 }
 
 export const App: React.FC = () => {
-  const [role, setRole] = useState<Role>('ops_tang');
+  const [role, setRole] = useState<Role>(() => resolveInitialRole());
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+
+  // LAN multi-user per-role auth state
+  const [authChecking, setAuthChecking] = useState(true);
+  const [lanAuthEnabled, setLanAuthEnabled] = useState(false);
+  const [lanAuthenticated, setLanAuthenticated] = useState(true);
+  const [loginRole, setLoginRole] = useState<Role>(() => resolveInitialRole());
+  const [loginCode, setLoginCode] = useState('');
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [verifyingLogin, setVerifyingLogin] = useState(false);
 
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [healthOnline, setHealthOnline] = useState(false);
@@ -120,6 +154,39 @@ export const App: React.FC = () => {
     [],
   );
 
+  // Initial LAN auth check on mount
+  useEffect(() => {
+    let alive = true;
+    const initRole = resolveInitialRole();
+    getAuthStatus(initRole)
+      .then((res) => {
+        if (!alive) return;
+        setLanAuthEnabled(Boolean(res.lan_auth));
+        if (res.lan_auth) {
+          if (res.authenticated && res.role && res.role in ROLE_MAP) {
+            setRole(res.role);
+            setLanAuthenticated(true);
+          } else {
+            setLoginRole(initRole);
+            setLanAuthenticated(false);
+          }
+        } else {
+          setLanAuthenticated(true);
+        }
+      })
+      .catch(() => {
+        if (!alive) return;
+        setLanAuthEnabled(false);
+        setLanAuthenticated(true);
+      })
+      .finally(() => {
+        if (alive) setAuthChecking(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
   // Health check polling
   useEffect(() => {
     let alive = true;
@@ -158,15 +225,33 @@ export const App: React.FC = () => {
     el.style.height = `${Math.min(el.scrollHeight, 150)}px`;
   }, [inputText]);
 
-  const refreshSessionsList = useCallback(async (targetRole: Role, gen: number) => {
-    try {
-      const res = await getSessions(targetRole);
-      if (roleGenRef.current !== gen) return;
-      setSessions(Array.isArray(res.sessions) ? res.sessions : []);
-    } catch {
-      // silent if backend agent not yet ready
-    }
-  }, []);
+  const handleUnauthorizedIfNeeded = useCallback(
+    (err: unknown): boolean => {
+      if (lanAuthEnabled && err instanceof ApiError && err.status === 401) {
+        clearStoredLanAuth();
+        setLoginRole(role);
+        setLoginCode('');
+        setLoginError('岗位口令已失效或未授权，请重新输入当前岗位口令');
+        setLanAuthenticated(false);
+        return true;
+      }
+      return false;
+    },
+    [lanAuthEnabled, role],
+  );
+
+  const refreshSessionsList = useCallback(
+    async (targetRole: Role, gen: number) => {
+      try {
+        const res = await getSessions(targetRole);
+        if (roleGenRef.current !== gen) return;
+        setSessions(Array.isArray(res.sessions) ? res.sessions : []);
+      } catch (err) {
+        handleUnauthorizedIfNeeded(err);
+      }
+    },
+    [handleUnauthorizedIfNeeded],
+  );
 
   const loadBriefingForRole = useCallback(
     async (targetRole: Role, gen: number) => {
@@ -178,10 +263,11 @@ export const App: React.FC = () => {
         setBriefing(rep);
       } catch (err) {
         if (roleGenRef.current !== gen) return;
+        if (handleUnauthorizedIfNeeded(err)) return;
         const msg =
           err instanceof ApiError
             ? err.message
-            : '暂时无法连接 O-Agent 智能体服务，请确认后端 8098 端口已启动。';
+            : '暂时无法连接 O-Agent 智能体服务，请确认服务端 8098 端口已启动。';
         setBriefingError(msg);
         setBriefing(null);
       } finally {
@@ -190,11 +276,12 @@ export const App: React.FC = () => {
         }
       }
     },
-    [],
+    [handleUnauthorizedIfNeeded],
   );
 
-  // Load briefing & sessions whenever role changes (strictly resets session)
+  // Load briefing & sessions once authenticated or whenever role changes
   useEffect(() => {
+    if (authChecking || (lanAuthEnabled && !lanAuthenticated)) return;
     const gen = ++roleGenRef.current;
     setActiveSessionId('');
     setActiveTitle('O-Agent · 今日订单工作台');
@@ -206,9 +293,52 @@ export const App: React.FC = () => {
 
     void loadBriefingForRole(role, gen);
     void refreshSessionsList(role, gen);
-  }, [role, loadBriefingForRole, refreshSessionsList]);
+  }, [
+    role,
+    authChecking,
+    lanAuthEnabled,
+    lanAuthenticated,
+    loadBriefingForRole,
+    refreshSessionsList,
+  ]);
+
+  const handleLanLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = loginCode.trim().toUpperCase();
+    if (!trimmed) {
+      setLoginError('请输入管理员分发的 6 位岗位口令');
+      return;
+    }
+    setVerifyingLogin(true);
+    setLoginError(null);
+    try {
+      await verifyLanRole(loginRole, trimmed);
+      setStoredLanAuth(loginRole, trimmed);
+      setRole(loginRole);
+      setLanAuthenticated(true);
+      setLoginCode('');
+      pushToast(`已验证并绑定「${ROLE_MAP[loginRole].name}」岗位权限`, 'success');
+    } catch (err) {
+      setLoginError(
+        err instanceof ApiError
+          ? err.message
+          : '口令验证失败，请确认内网连接正常',
+      );
+    } finally {
+      setVerifyingLogin(false);
+    }
+  };
+
+  const handleLogoutLanRole = () => {
+    clearStoredLanAuth();
+    setLoginRole(role);
+    setLoginCode('');
+    setLoginError(null);
+    setLanAuthenticated(false);
+  };
 
   const handleRoleChange = (nextRole: Role) => {
+    if (lanAuthEnabled) return;
     if (nextRole === role) return;
     setRole(nextRole);
     pushToast(`已切换至「${ROLE_MAP[nextRole].shortLabel}」权限视角`, 'info');
@@ -234,6 +364,7 @@ export const App: React.FC = () => {
       const loadedMsgs = Array.isArray(data.messages) ? data.messages : [];
       setMessages(loadedMsgs);
     } catch (err) {
+      if (handleUnauthorizedIfNeeded(err)) return;
       pushToast(
         err instanceof Error ? err.message : '加载历史对话失败',
         'error',
@@ -281,6 +412,7 @@ export const App: React.FC = () => {
       void refreshSessionsList(role, gen);
     } catch (err) {
       if (roleGenRef.current !== gen) return;
+      if (handleUnauthorizedIfNeeded(err)) return;
       const errMsg =
         err instanceof Error ? err.message : '发送消息失败，请稍后重试';
       setMessages((prev) => [
@@ -335,6 +467,7 @@ export const App: React.FC = () => {
         });
         pushToast(`已开始下载表单：${filename}`, 'success');
       } catch (err) {
+        if (handleUnauthorizedIfNeeded(err)) return;
         pushToast(
           err instanceof Error ? err.message : '文件下载失败',
           'error',
@@ -373,6 +506,7 @@ export const App: React.FC = () => {
       }
     } catch (err) {
       if (roleGenRef.current !== gen) return;
+      if (handleUnauthorizedIfNeeded(err)) return;
       pushToast(
         err instanceof Error ? err.message : '导出文件失败，请稍后重试',
         'error',
@@ -440,6 +574,7 @@ export const App: React.FC = () => {
       void refreshSessionsList(role, gen);
     } catch (err) {
       if (roleGenRef.current !== gen) return;
+      if (handleUnauthorizedIfNeeded(err)) return;
       const errMsg =
         err instanceof Error ? err.message : '表单解析失败，请重试';
       pushToast(errMsg, 'error');
@@ -515,6 +650,106 @@ export const App: React.FC = () => {
     }
   };
 
+  if (authChecking) {
+    return (
+      <div className="lan-gate-screen">
+        <div className="center-loading">
+          <Loader2 size={22} className="spin" />
+          <span>正在连接凤凰国际 O-Agent…</span>
+        </div>
+      </div>
+    );
+  }
+
+  // LAN Multi-User Role Login Gate (strictly isolates colleagues by role key)
+  if (lanAuthEnabled && !lanAuthenticated) {
+    const selectedMeta = ROLE_MAP[loginRole];
+    return (
+      <div className="lan-gate-screen" id="lan-role-login-gate">
+        <form className="lan-gate-card" onSubmit={handleLanLoginSubmit}>
+          <div className="lan-gate-brand">
+            <div className="brand-logo">
+              <Sparkles size={18} />
+            </div>
+            <div>
+              <h2>凤凰国际 · O-Agent 沃尔玛订单智能体</h2>
+              <p>内网多岗位协同入口 · 输入岗位专属口令后直接与 O-Agent 对话办单</p>
+            </div>
+          </div>
+
+          <div className="lan-role-grid" role="radiogroup" aria-label="选择你的岗位">
+            {ROLES.map((item) => {
+              const active = item.role === loginRole;
+              return (
+                <button
+                  key={item.role}
+                  type="button"
+                  id={`gate-role-${item.role}`}
+                  className={`lan-role-tile ${active ? 'is-selected' : ''}`}
+                  onClick={() => {
+                    setLoginRole(item.role);
+                    setLoginError(null);
+                  }}
+                >
+                  <span
+                    className="role-avatar small"
+                    style={{ backgroundColor: item.accent }}
+                  >
+                    {item.avatar}
+                  </span>
+                  <div className="lan-role-tile-info">
+                    <strong>{item.name}</strong>
+                    <span>{item.tag}</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="lan-selected-hint">
+            <ShieldCheck size={15} />
+            <div>
+              <strong>{selectedMeta.name}权限范围：</strong>
+              <span>{selectedMeta.guardHint}</span>
+            </div>
+          </div>
+
+          <label className="field-group" htmlFor="lan-role-key-input">
+            <span className="lan-key-label">
+              <KeyRound size={14} /> 请输入「{selectedMeta.name}」6 位专属岗位口令
+            </span>
+            <input
+              id="lan-role-key-input"
+              type="password"
+              autoComplete="off"
+              value={loginCode}
+              onChange={(e) => setLoginCode(e.target.value)}
+              placeholder="输入管理员分发的 6 位口令（本机浏览器将自动记住）"
+              autoFocus
+            />
+          </label>
+
+          {loginError && <div className="modal-notice danger">{loginError}</div>}
+
+          <button
+            type="submit"
+            id="btn-lan-login-submit"
+            className="btn-primary lan-submit-btn"
+            disabled={verifyingLogin}
+          >
+            {verifyingLogin ? (
+              <>
+                <Loader2 size={15} className="spin" /> 正在核验岗位口令…
+              </>
+            ) : (
+              <>进入「{selectedMeta.name}」O-Agent 对话工作台</>
+            )}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   const currentRoleMeta = ROLE_MAP[role];
 
   return (
@@ -527,8 +762,10 @@ export const App: React.FC = () => {
         activeSessionId={activeSessionId}
         health={health}
         healthOnline={healthOnline}
+        lanAuthLocked={lanAuthEnabled}
         onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
         onRoleChange={handleRoleChange}
+        onLogoutLanRole={handleLogoutLanRole}
         onNewChat={handleNewChat}
         onSelectSession={handleSelectSession}
         onOpenSettings={() => setSettingsOpen(true)}

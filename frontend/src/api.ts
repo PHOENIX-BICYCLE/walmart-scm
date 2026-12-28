@@ -55,6 +55,55 @@ async function parseError(res: Response): Promise<ApiError> {
   return new ApiError(res.status, message, detail);
 }
 
+const LAN_AUTH_STORAGE_KEY = 'phoenix_o_agent_lan_auth_v1';
+
+export type StoredLanAuth = {
+  role: Role;
+  key: string;
+};
+
+export function getStoredLanAuth(): StoredLanAuth | null {
+  try {
+    const raw = window.localStorage.getItem(LAN_AUTH_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredLanAuth>;
+    if (typeof parsed.role === 'string' && typeof parsed.key === 'string' && parsed.key.trim()) {
+      return { role: parsed.role as Role, key: parsed.key.trim().toUpperCase() };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+export function setStoredLanAuth(role: Role, key: string): void {
+  try {
+    window.localStorage.setItem(
+      LAN_AUTH_STORAGE_KEY,
+      JSON.stringify({ role, key: key.trim().toUpperCase() }),
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearStoredLanAuth(): void {
+  try {
+    window.localStorage.removeItem(LAN_AUTH_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function resolveRoleKeyHeader(role: Role | null): string | null {
+  if (!role) return null;
+  const stored = getStoredLanAuth();
+  if (stored && stored.role === role && stored.key) {
+    return stored.key;
+  }
+  return null;
+}
+
 async function requestJson<T>(
   url: string,
   role: Role | null,
@@ -63,6 +112,10 @@ async function requestJson<T>(
   const headers = new Headers(init.headers);
   if (role) {
     headers.set('X-Role', role);
+    const roleKey = resolveRoleKeyHeader(role);
+    if (roleKey && !headers.has('X-Role-Key')) {
+      headers.set('X-Role-Key', roleKey);
+    }
   }
   if (
     init.body &&
@@ -80,6 +133,33 @@ async function requestJson<T>(
 
 export function getHealth(): Promise<HealthStatus> {
   return requestJson<HealthStatus>('/health', null, { method: 'GET' });
+}
+
+export function getAuthStatus(role: Role | null): Promise<{
+  lan_auth: boolean;
+  authenticated: boolean;
+  role: Role | null;
+}> {
+  return requestJson<{
+    lan_auth: boolean;
+    authenticated: boolean;
+    role: Role | null;
+  }>('/api/auth/status', role, { method: 'GET' });
+}
+
+export function verifyLanRole(
+  role: Role,
+  accessKey: string,
+): Promise<{ ok: boolean; lan_auth: boolean; role: Role; role_cn: string }> {
+  return requestJson<{
+    ok: boolean;
+    lan_auth: boolean;
+    role: Role;
+    role_cn: string;
+  }>('/api/auth/verify', null, {
+    method: 'POST',
+    body: JSON.stringify({ role, access_key: accessKey.trim().toUpperCase() }),
+  });
 }
 
 export function getBriefing(role: Role): Promise<Reply> {
@@ -230,6 +310,10 @@ export async function downloadWithRole(
   const headers: Record<string, string> = {
     'X-Role': role,
   };
+  const roleKey = resolveRoleKeyHeader(role);
+  if (roleKey) {
+    headers['X-Role-Key'] = roleKey;
+  }
   const init: RequestInit = { method, headers };
   if (method === 'POST' && options?.body !== undefined) {
     headers['Content-Type'] = 'application/json';

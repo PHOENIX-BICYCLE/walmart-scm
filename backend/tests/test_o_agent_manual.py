@@ -302,3 +302,54 @@ def test_reverse_flows_d7_reject_po_cancel_and_otif_delay(client):
     assert core_batch(client, 260)["status"] == "CANCELLED"
     po_canc = ok(client.get(CORE + "feishu/po-list?batch_id=260", headers={"X-Role": "ops_tang"}))
     assert all(r["po_status"] == "❌ 已取消" for r in po_canc["rows"])
+
+
+def test_lan_multi_user_role_key_enforcement(client, tmp_path, monkeypatch):
+    from backend.core import lan_auth
+
+    codes_file = tmp_path / "lan_codes.json"
+    monkeypatch.setenv("PHOENIX_LAN_AUTH", "1")
+    monkeypatch.setenv("PHOENIX_LAN_CODES_PATH", str(codes_file))
+
+    codes = lan_auth.ensure_role_codes(codes_file)
+    assert set(codes) == set(ROLES)
+    assert all(len(v) == 6 for v in codes.values())
+
+    # 1. /health and /api/auth/status remain reachable; unauthenticated /api/agent & /api/core return 401
+    st = ok(client.get("/api/auth/status", headers={"X-Role": "ops_tang"}))
+    assert st == {"lan_auth": True, "authenticated": False, "role": None}
+    assert client.get("/api/agent/briefing?role=ops_tang", headers={"X-Role": "ops_tang"}).status_code == 401
+    assert client.get(CORE + "feishu/po-list", headers={"X-Role": "ops_tang"}).status_code == 401
+
+    # 2. Wrong code or using factory_yc's code while claiming ops_tang is rejected with 401
+    assert (
+        client.post("/api/auth/verify", json={"role": "ops_tang", "access_key": "000000"}).status_code
+        == 401
+    )
+    assert (
+        client.get(
+            CORE + "feishu/po-list",
+            headers={"X-Role": "ops_tang", "X-Role-Key": codes["factory_yc"]},
+        ).status_code
+        == 401
+    )
+
+    # 3. Valid role + matching 6-char code succeeds and locks factory_yc within factory RBAC
+    ver = ok(client.post("/api/auth/verify", json={"role": "ops_tang", "access_key": codes["ops_tang"].lower()}))
+    assert ver["ok"] is True and ver["role"] == "ops_tang"
+
+    ops_po = ok(
+        client.get(
+            CORE + "feishu/po-list",
+            headers={"X-Role": "ops_tang", "X-Role-Key": codes["ops_tang"]},
+        )
+    )
+    assert ops_po["total_lines"] > 0
+
+    assert (
+        client.get(
+            CORE + "feishu/po-list",
+            headers={"X-Role": "factory_yc", "X-Role-Key": codes["factory_yc"]},
+        ).status_code
+        == 403
+    )
