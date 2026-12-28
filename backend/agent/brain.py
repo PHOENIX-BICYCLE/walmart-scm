@@ -32,6 +32,7 @@ from backend.core.rbac import get as rbac_get
 from . import cards as C
 from . import intents as NL
 from . import llm_client, store
+from . import o_agent_flows as OA
 from .cards import BOSS, DOC, FACT, MINI, OPS, A, M
 
 FROZEN = ("LOCKED", "CHANGE_REQUESTED", "RELOCKED")
@@ -42,6 +43,7 @@ ACTION_LABELS = {
     "plan": "纳入规划",
     "submit": "提交锁单审批",
     "lock": "审批并锁单",
+    "reject": "驳回退回重调",
     "request": "申请解锁变更",
     "unlock": "授权解锁",
     "relock": "重新锁定",
@@ -57,13 +59,14 @@ ACTION_LABELS = {
 }
 
 STATE_GUIDE = {
-    "DRAFT": "草稿批次尚未纳入规划，请先点击「纳入规划」进入规划中，再提交锁单审批。",
-    "PLANNING": "批次处于规划中，可先算柜，再点击「提交锁单审批」进入待锁单审批。",
-    "MINI_REVIEW": "批次已在待锁单审批阶段，由锁单审批人点击「审批并锁单」；如需调整方案请重新算柜。",
-    "LOCKED": "批次已锁单（生产锁版）：任何数量修改都会被拦截并登记差异。如需变更，请由业务运营/单证发起解锁变更单（需 RevLog 或 D7 编号），再由锁单审批人授权解锁。",
+    "DRAFT": "草稿批次尚未纳入规划，可直接对我说「纳入规划」进入规划中，再提交锁单审批。",
+    "PLANNING": "批次处于规划中，可先算柜，再对我说「提交锁单审批」进入待锁单审批。",
+    "MINI_REVIEW": "批次已在待锁单审批阶段，由锁单审批人确认「同意锁单」或「驳回退回重调」。",
+    "LOCKED": "批次已锁单（生产锁版）：任何数量修改都会被拦截并登记差异。如需变更，请由业务运营/单证发起解锁变更单（附 RevLog 或 D7 编号），再由锁单审批人授权解锁。",
     "CHANGE_REQUESTED": "变更申请已登记，等待锁单审批人授权解锁（unlock）后才能修改数量。",
-    "UNLOCKED": "批次已解锁，可调整数量（edit）后点击「重新锁定」（relock）。",
+    "UNLOCKED": "批次已解锁，可调整数量（edit）后由锁单审批人「重新锁定」（relock）。",
     "RELOCKED": "批次已重新锁定；如需再次变更请重新发起解锁变更单。",
+    "CANCELLED": "批次已取消闭环；如需核对请查看最终版 PO LIST。",
 }
 
 
@@ -148,6 +151,11 @@ def _export_payload(kind: str, batch_id: int | None, fmt: str = "xlsx") -> dict:
     elif kind == "return":
         url = f"/api/core/export/return?batch_id={batch_id}&fmt={fmt}"
         filename = f"return-{batch_id}.{'csv' if fmt == 'csv' else 'xlsx'}"
+    elif kind == "po_list":
+        url = "/api/core/export/po_list?" + (
+            f"batch_id={batch_id}&fmt={fmt}" if batch_id else f"fmt={fmt}"
+        )
+        filename = f"FINAL_PO_LIST_{batch_id or 'ALL'}.{'csv' if fmt == 'csv' else 'xlsx'}"
     else:
         url = "/api/core/export/customs?" + (
             f"batch_id={batch_id}&fmt={fmt}" if batch_id else f"fmt={fmt}"
@@ -476,6 +484,14 @@ def _no_batch_guidance(turn: Turn, what: str) -> None:
 def _permission_hint(action: str | None, intent: str | None) -> str:
     if action in ("lock", "unlock", "relock") or intent in ("lock", "unlock", "relock"):
         return "锁单、授权解锁与重新锁定仅锁单审批人可执行。"
+    if action == "reject" or intent in ("reject", "cancel_po"):
+        return "D7 方案驳回退回与 PO 取消仅锁单审批人与业务运营可执行。"
+    if intent == "po_list":
+        return "最终版客户 PO LIST 仅对内部业务运营、单证（限所属品类）、锁单审批人与管理层开放；工厂端请使用脱敏算柜返表。"
+    if intent == "bv_flow":
+        return "验货与付款各节点按岗位严格分工：工厂报货好、业务运营预约 BV 与发水单催票、单证提 ERP 付款与转水单。"
+    if intent == "revlog_stage":
+        return "Retail Link Revision Log 提交与终审登记仅对业务运营、单证与锁单审批人开放。"
     if action == "inspect" or intent == "inspect":
         return "验货登记与一录联三表仅业务运营可执行。"
     if intent == "forecast":
@@ -487,7 +503,7 @@ def _permission_hint(action: str | None, intent: str | None) -> str:
     if action in ("allocate", "export", "virtual") or intent in ("reverse", "allocate", "rcep", "export"):
         return "单证、核销、报关反查与导出对工厂端不可见；单证角色也只能查看所属品类（自行车单证 BIKE／锂电与禧玛诺单证 EBIKE·配件）。"
     if intent == "solve":
-        return "算柜仅业务运营、单证与锁单审批人可执行；工厂端请使用返表回填与节点查看。"
+        return "算柜仅业务运营、单证与锁单审批人可执行；工厂端请直接上传本厂算柜返表或对话回填实装数量。"
     return "当前角色只能查看和操作自己权限范围内的批次与事件。"
 
 
@@ -1076,8 +1092,15 @@ def _h_exceptions(turn: Turn, ent: dict) -> None:
 
 
 def _detect_kind(content: bytes, filename: str, batch_id=None) -> str:
+    raw = content
+    if filename.lower().endswith(".csv"):
+        conv = OA.csv_bytes_to_xlsx_bytes(content)
+        if conv:
+            raw = conv
+    if OA.parse_factory_return_rows(raw, filename):
+        return "factory_return"
     try:
-        wb = openpyxl.load_workbook(BytesIO(content), data_only=True, read_only=True)
+        wb = openpyxl.load_workbook(BytesIO(raw), data_only=True, read_only=True)
         try:
             names = [s.title.lower() for s in wb.worksheets]
             ws = next((s for s in wb.worksheets if "revision log" in s.title.lower()), wb.active)
@@ -1285,7 +1308,7 @@ def _line_level_reply(turn: Turn, res: dict, att: dict | None = None) -> None:
     turn.assistant = summary
     turn.tag = C.TAG_A2
     turn.ctx["last_snapshot_id"] = res.get("snapshot_id")
-    turn.suggested = ["看看最近订单有什么异常和静默跳船期", "拉一下邮箱最新的 Revision Log", "今天有什么急事待拍板"]
+    turn.suggested = ["看看最近订单有什么异常和静默跳船期", "拉一下邮箱最新的 Revision Log", "输出最终版 PO LIST 对接飞书"]
 
 
 def run_attachment(turn: Turn, att: dict, text: str) -> None:
@@ -1302,6 +1325,20 @@ def run_attachment(turn: Turn, att: dict, text: str) -> None:
         batch_id = (att.get("summary") or {}).get("batch_id") or turn.ctx.get("batch_id")
     if not content:
         raise HTTPException(422, "上传文件为空")
+    if filename.lower().endswith(".csv"):
+        conv = OA.csv_bytes_to_xlsx_bytes(content)
+        if conv:
+            content = conv
+
+    ret_rows = OA.parse_factory_return_rows(content, filename)
+    if ret_rows and hint is None:
+        try:
+            if OA.handle_factory_return_upload(turn, ret_rows, filename, batch_id):
+                store.set_attachment_summary(attachment_id, role, kind="factory_return", status="processed", summary={"rows": len(ret_rows), "batch_id": turn.ctx.get("batch_id")})
+                return
+        except HTTPException as e:
+            _explain_error(turn, e, intent="feedback" if role in FACT else "edit")
+            return
 
     kind = att.get("kind") if att.get("kind") not in (None, "", "unknown", "stored") else None
     if hint is not None:
@@ -1310,30 +1347,41 @@ def run_attachment(turn: Turn, att: dict, text: str) -> None:
         kind = _detect_kind(content, filename, batch_id if ("po" in (text or "").lower() or "po list" in (text or "").lower() or hint is not None) else None)
         store.set_attachment_summary(attachment_id, role, kind=kind)
 
+    if kind == "factory_return" and ret_rows:
+        try:
+            if OA.handle_factory_return_upload(turn, ret_rows, filename, batch_id):
+                store.set_attachment_summary(attachment_id, role, kind="factory_return", status="processed", summary={"rows": len(ret_rows), "batch_id": turn.ctx.get("batch_id")})
+                return
+        except HTTPException as e:
+            _explain_error(turn, e, intent="feedback" if role in FACT else "edit")
+            return
+
     if kind == "po_list":
         if batch_id is None:
+            turn.ctx["pending_po_list_att"] = attachment_id
             summary = (
-                f"已识别「{filename}」为 PO List（列：po / sku / qty），但还缺少目标批次：请上传时带上 batch_id，"
-                "或直接说「上传 PO List 拆柜重核销 260」。"
+                f"已识别「{filename}」为 PO List（列：po / sku / qty），请确认要核销的目标批次号："
+                "直接对我说一句「帮 260 核销刚才这张表」（或「帮我 260 核销要货单」）即可完成核销。"
             )
             turn.cards.append(
                 C.error_card(
                     "PO List 需要指定批次",
                     summary,
-                    badges=["PO List", "缺少批次", "拆柜重核销"],
+                    badges=["PO List", "缺少批次", "对话回复批次号即可"],
                     metrics=[M("文件", filename), M("大小", att.get("size", len(content)), "字节")],
                     actions=[],
                 )
             )
             turn.assistant = summary
             turn.tag = C.TAG_A2
-            turn.suggested = ["帮我 260 核销要货单", "导出 260 报关清单", "查一下印尼产地证核销和缺口"]
+            turn.suggested = ["帮 260 核销刚才这张表", "帮我 260 核销要货单", "查一下印尼产地证核销和缺口"]
             return
         try:
             res = turn.tool("writeoff.upload_list", "PO List 拆柜重核销", lambda db: writeoff.upload_list(db, role, batch_id, content))
         except HTTPException as e:
             _explain_error(turn, e, intent="allocate")
             return
+        turn.ctx.pop("pending_po_list_att", None)
         store.set_attachment_summary(attachment_id, role, kind="po_list", status="processed", summary={"batch_id": batch_id, "run": res.get("run"), "physical": res.get("physical"), "gap": res.get("gap")})
         _writeoff_reply(turn, batch_id, res, source=f"PO List 上传（{filename}）")
         return
@@ -2218,6 +2266,13 @@ def _h_allocate(turn: Turn, ent: dict, text: str) -> None:
         _no_batch_guidance(turn, "要货单核销")
         return
     turn.ctx["batch_id"] = batch_id
+    pending_att_id = turn.ctx.get("pending_po_list_att")
+    if pending_att_id and any(w in text for w in ("刚才", "这张表", "刚传", "该表")):
+        att = store.get_attachment(turn.role, str(pending_att_id))
+        if att and att.get("content"):
+            att["batch_id_hint"] = batch_id
+            run_attachment(turn, att, text)
+            return
     low = text.lower()
     if any(w in low for w in ("上传", "拖拽", "附件", "po list", "excel", "xlsx", "文件", "清单")) and ("上传" in text or "拖拽" in text or "附件" in text or "po list" in low):
         b = turn.fresh_batch(batch_id)
@@ -2705,8 +2760,8 @@ def _h_batch(turn: Turn, ent: dict) -> None:
 def _do_export(turn: Turn, payload: dict) -> None:
     role = turn.role
     kind = payload.get("kind") or payload.get("export_kind") or "return"
-    if kind not in ("d7", "customs", "return"):
-        raise HTTPException(422, "未知导出类型，仅支持 d7 / customs / return")
+    if kind not in ("d7", "customs", "return", "po_list"):
+        raise HTTPException(422, "未知导出类型，仅支持 d7 / customs / return / po_list")
     fmt = payload.get("fmt") or "xlsx"
     if fmt not in ("xlsx", "csv"):
         raise HTTPException(422, "导出格式仅支持 xlsx / csv")
@@ -2735,6 +2790,15 @@ def _do_export(turn: Turn, payload: dict) -> None:
         summary = f"批次 {batch_id} 工厂返表（{fmt.upper()}，{size_kb} KB）已生成，含 PO / SKU / 计划数量 / 体积 / 工厂实装回填对照。点击下方按钮以带 X-Role 的同源请求下载。"
         badges = ["工厂返表", fmt.upper(), f"批次 {batch_id}", "带角色头下载"]
         btn = "下载工厂返表"
+    elif kind == "po_list":
+        scope = f"批次 {batch_id}" if batch_id else "全部可见批次"
+        title = f"最终版 PO LIST 已生成 · {scope}"
+        summary = (
+            f"最终版 PO LIST（{fmt.upper()}，{size_kb} KB，范围：{scope}）已汇总收单校验、算柜返表、D7/RevLog 双阶状态、"
+            "预测要货单核销、BV 验货水单与产地证状态并剔除全部敏感单价，可直接对接飞书看板。"
+        )
+        badges = ["最终版 PO LIST", fmt.upper(), "飞书看板标准表", "无单价脱敏"]
+        btn = "下载最终版 PO LIST"
     else:
         scope = f"批次 {batch_id}" if batch_id else "全部可见批次"
         title = f"报关清单已生成 · {scope}"
@@ -2751,12 +2815,18 @@ def _do_export(turn: Turn, payload: dict) -> None:
             {"item": "kind", "value": kind},
         ],
     )
+    export_kind_labels = {
+        "d7": "D7 修订表",
+        "return": "工厂返表",
+        "customs": "报关清单",
+        "po_list": "最终版 PO LIST",
+    }
     card = C.card(
         "receipt",
         title,
         summary,
         badges=badges,
-        metrics=[M("文件大小", size_kb, "KB"), M("格式", fmt.upper()), M("批次", batch_id or "全部"), M("导出类型", {"d7": "D7 修订表", "return": "工厂返表", "customs": "报关清单"}[kind])],
+        metrics=[M("文件大小", size_kb, "KB"), M("格式", fmt.upper()), M("批次", batch_id or "全部"), M("导出类型", export_kind_labels[kind])],
         table_data=detail_tbl,
         actions=[dl],
     )
@@ -2772,6 +2842,9 @@ def _do_export(turn: Turn, payload: dict) -> None:
 def _h_export(turn: Turn, ent: dict, forced_kind: str | None) -> None:
     text = ent.get("_text") or ""
     kind = forced_kind or NL.extract_export_kind(text)
+    if kind == "po_list":
+        OA.handle_po_list(turn, ent, text)
+        return
     batch_id = _int_or_none(ent.get("batch_id")) or (
         _int_or_none((ent.get("missing_batches") or [None])[0])
     )
@@ -2822,14 +2895,14 @@ def _h_state(turn: Turn, ent: dict, intent: str, text: str) -> None:
         _do_transition(turn, {"batch_id": batch_id, "evidence": ev}, "request")
         return
     if intent == "edit":
-        q = _filter_quantities(turn, batch_id, ent.get("quantities") or {})
+        q = _resolve_quantities(turn, batch_id, ent, text, intent="edit")
         if not q:
             _edit_guidance(turn, batch_id)
             return
         _do_transition(turn, {"batch_id": batch_id, "quantities": q}, "edit")
         return
     if intent == "feedback":
-        q = _filter_quantities(turn, batch_id, ent.get("quantities") or {})
+        q = _resolve_quantities(turn, batch_id, ent, text, intent="feedback")
         if not q:
             _feedback_guidance(turn, batch_id)
             return
@@ -2848,28 +2921,60 @@ def _filter_quantities(turn: Turn, batch_id: int, q: dict) -> dict[str, int]:
     return {str(k): v for k, v in q.items() if str(k) in ids}
 
 
+def _resolve_quantities(turn: Turn, batch_id: int, ent: dict, text: str, *, intent: str) -> dict[str, int]:
+    """Resolve line_id->qty from explicit line_ids, 9-digit Item NBR (SKU), or '全部按原数回填'."""
+    q = _filter_quantities(turn, batch_id, ent.get("quantities") or {})
+    if q:
+        return q
+    sku_q = ent.get("sku_quantities") or {}
+    wants_all_plan = intent == "feedback" and any(
+        w in text for w in ("全部按", "按原数", "按计划", "完全一致", "原数量", "无差异")
+    )
+    if not sku_q and not wants_all_plan:
+        return {}
+    b = turn.safe("batch_lock.batches", "按车型匹配批次行", lambda db: batch_lock.batches(db, turn.role, batch_id), default=None)
+    if not b:
+        return {}
+    lines = b.get("lines") or []
+    if sku_q:
+        po_filter = str(ent.get("po") or "")
+        mapped: dict[str, int] = {}
+        for sku, qty in sku_q.items():
+            cands = [ln for ln in lines if str(ln.get("sku")) == str(sku)]
+            if po_filter:
+                po_cands = [ln for ln in cands if str(ln.get("po")) == po_filter]
+                if po_cands:
+                    cands = po_cands
+            for ln in cands:
+                mapped[str(ln["line_id"])] = int(qty)
+        if mapped:
+            return mapped
+    if wants_all_plan:
+        return {str(ln["line_id"]): int(ln["qty"]) for ln in lines}
+    return {}
+
+
 def _h_unknown(turn: Turn, ent: dict, text: str) -> None:
     role = turn.role
     turn.tag = C.TAG_BOTH
     prompts = C.suggested_for(role)
     summary = (
-        "我是凤凰国际北美沃尔玛供应链双 Agent 助手：Agent 1 负责 75 天备料预测与资金（机密域），Agent 2 负责收单异常、Revision Log 双源比对、"
-        "分品类算柜/拆柜重算、批次锁版状态机、验货一录联三表、要货单核销与印尼 RCEP 产地证、全链路控制塔与 D7 导出。"
-        "可以直接说人话，例如「算一下 260 悦驰的柜子」「把 260 申请解锁，依据 RevLog:20261211-01」；也可以拖拽上传 Line Level / Revision Log / PO List。"
+        "我是凤凰国际沃尔玛订单智能体（O-Agent）：不用找菜单和复杂按钮，你只需要按当前角色**直接发送表单（Excel / CSV）或直接用大白话吩咐我**。"
+        "我覆盖收单异常校验、算柜/返表自动识别、D7 与系统 Revision Log 双阶跟进、预测要货单核销、BV 验货与水单双轨流转、"
+        "反向流程（D7驳回重调 / PO取消联动 / OTIF保交期五步法）以及最终版 PO LIST 对接飞书看板。"
     )
     turn.cards.append(
         C.card(
             "receipt",
             "我可以帮你做什么",
             summary,
-            badges=["使用引导", C.ROLE_LABEL[role]],
-            metrics=[M("当前角色", C.ROLE_LABEL[role]), M("可用建议", len(prompts), "条")],
+            badges=["O-Agent 对话指引", C.ROLE_LABEL[role]],
+            metrics=[M("当前角色", C.ROLE_LABEL[role]), M("可直接对我说", len(prompts), "条")],
             actions=[],
         )
     )
     turn.assistant = (
-        "我暂时没听懂这句话。你可以直接说业务动作，例如「帮我算一下 260 悦驰的柜子」「看看 260 现在走到哪个节点了」「导出 D7」；"
-        "下方建议问题也可以一键继续。"
+        "我暂时没听懂这句话。你可以直接拖入表单，或直接说业务动作，例如「看看今日 7 类超期预警」「算一下 260 悦驰的柜子」「输出最终版 PO LIST 对接飞书」。"
     )
     turn.suggested = prompts
 
@@ -2916,6 +3021,20 @@ def _llm_polish(turn: Turn, cfg: dict, intent: str) -> None:
 def _dispatch_chat(turn: Turn, intent: str, ent: dict, text: str) -> None:
     if intent == "briefing":
         run_briefing(turn)
+    elif intent == "sla_warnings":
+        OA.handle_sla_warnings(turn, ent)
+    elif intent == "po_list":
+        OA.handle_po_list(turn, ent, text)
+    elif intent == "reject":
+        OA.handle_reject(turn, ent, text, _no_batch_guidance)
+    elif intent == "revlog_stage":
+        OA.handle_revlog_stage(turn, ent, text, _no_batch_guidance)
+    elif intent == "bv_flow":
+        OA.handle_bv_flow(turn, ent, text, _no_batch_guidance)
+    elif intent == "cancel_po":
+        OA.handle_cancel_po(turn, ent, text, _no_batch_guidance)
+    elif intent == "otif_delay":
+        OA.handle_otif_delay(turn, ent, text, _no_batch_guidance)
     elif intent == "risk":
         _h_risk(turn, ent, text)
     elif intent == "revisions_mail":
@@ -2961,7 +3080,7 @@ def run_chat(role: str, ctx: dict | None, message: str, *, attachment: dict | No
             t.cards.append(
                 C.error_card(
                     "请输入你想处理的事项",
-                    "可以试试问「今天有什么急事待拍板」「帮我算一下 260 悦驰的柜子」「导出 260 的 D7」，或直接拖拽上传 Line Level / Revision Log / PO List。",
+                    "可以试试问「今天有什么急事待拍板」「帮我算一下 260 悦驰的柜子」「输出最终版 PO LIST 对接飞书」，或直接拖拽上传 Line Level / Revision Log / 工厂算柜返表 / PO List。",
                     badges=["空消息"],
                     actions=[],
                 )
@@ -3046,6 +3165,7 @@ def _act_virtual(turn: Turn, payload: dict) -> None:
 ACTION_HANDLERS = {
     "plan": lambda t, p: _do_transition(t, p, "plan"),
     "submit": _do_submit,
+    "reject": lambda t, p: OA.handle_reject(t, {"batch_id": _int_or_none(p.get("batch_id"))}, str(p.get("reason") or ""), _no_batch_guidance),
     "lock": lambda t, p: _do_lock(t, p, "lock"),
     "request": lambda t, p: _do_transition(t, p, "request"),
     "unlock": lambda t, p: _do_transition(t, p, "unlock"),
@@ -3160,7 +3280,15 @@ def briefing(role: str) -> dict:
     return r
 
 
-_PERSIST_KEYS = ("batch_id", "last_packing", "last_revision", "last_conflict", "last_risk_id", "last_snapshot_id")
+_PERSIST_KEYS = (
+    "batch_id",
+    "last_packing",
+    "last_revision",
+    "last_conflict",
+    "last_risk_id",
+    "last_snapshot_id",
+    "pending_po_list_att",
+)
 
 
 def _persist_ctx(ctx: dict) -> dict:

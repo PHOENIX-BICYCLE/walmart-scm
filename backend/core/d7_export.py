@@ -124,6 +124,10 @@ def report(db, role, kind, batch_id=None, fmt="xlsx"):
             "is_virtual",
             "ship_date",
         ]
+    elif kind == "po_list":
+        from .po_list import export_po_list_bytes
+
+        return export_po_list_bytes(db, role, batch_id=batch_id, fmt=fmt)
     else:
         raise HTTPException(404)
 

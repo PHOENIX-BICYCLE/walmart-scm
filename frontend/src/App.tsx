@@ -1,21 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
-  Box,
-  Compass,
   FileSpreadsheet,
-  Hash,
   Loader2,
+  MessageSquareText,
   PanelLeftOpen,
-  PanelRightClose,
-  PanelRightOpen,
   Paperclip,
   RefreshCw,
   Send,
   Sparkles,
-  Table2,
   Upload,
-  X,
 } from 'lucide-react';
 import {
   ApiError,
@@ -29,41 +23,28 @@ import {
   uploadFile,
 } from './api';
 import { DecisionCardView } from './components/DecisionCardView';
-import { DrawerPanel } from './components/DrawerPanel';
-import type { DrawerStore } from './components/DrawerPanel';
 import { LlmConfigModal } from './components/LlmConfigModal';
 import { MarkdownLite } from './components/MarkdownLite';
 import { Sidebar } from './components/Sidebar';
-import { ToolTracesBar } from './components/ToolTracesBar';
-import { formatBatchStatus, ROLE_MAP } from './types';
+import {
+  formatAgentDisplayName,
+  formatBatchStatus,
+  ROLE_MAP,
+} from './types';
 import type {
   Action,
-  DecisionCardTable,
-  Drawer,
-  DrawerTab,
-  EventItem,
   HealthStatus,
   Message,
   Obj,
-  PackingOption,
   Reply,
-  RiskItem,
   Role,
   Session,
-  TowerRow,
 } from './types';
 
 type ToastItem = {
   id: number;
   tone: 'info' | 'success' | 'error';
   text: string;
-};
-
-const DRAWER_TAB_LABEL: Record<DrawerTab, string> = {
-  detail: '明细表',
-  packing: '2D 排装',
-  tower: '全链路控制塔',
-  feishu: '飞书协同流',
 };
 
 function getAgentBadgeClass(tag: string): string {
@@ -95,46 +76,6 @@ function findDownloadUrlInReply(reply: Reply): string | null {
   return null;
 }
 
-function parseDrawerPatch(hint: Drawer): Partial<DrawerStore> {
-  const data = hint.data || {};
-  if (hint.tab === 'detail') {
-    return {
-      detail: {
-        title: typeof data.title === 'string' ? data.title : undefined,
-        table: data.table as DecisionCardTable | undefined,
-      },
-    };
-  }
-  if (hint.tab === 'packing') {
-    return {
-      packing: {
-        batch_id: typeof data.batch_id === 'number' ? data.batch_id : undefined,
-        options: Array.isArray(data.options)
-          ? (data.options as PackingOption[])
-          : [],
-        selected_index:
-          typeof data.selected_index === 'number' ? data.selected_index : 0,
-      },
-    };
-  }
-  if (hint.tab === 'tower') {
-    return {
-      tower: {
-        rows: Array.isArray(data.rows) ? (data.rows as TowerRow[]) : [],
-        risks: Array.isArray(data.risks) ? (data.risks as RiskItem[]) : [],
-      },
-    };
-  }
-  if (hint.tab === 'feishu') {
-    return {
-      feishu: {
-        events: Array.isArray(data.events) ? (data.events as EventItem[]) : [],
-      },
-    };
-  }
-  return {};
-}
-
 export const App: React.FC = () => {
   const [role, setRole] = useState<Role>('ops_tang');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -144,7 +85,7 @@ export const App: React.FC = () => {
 
   const [sessions, setSessions] = useState<Session[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string>('');
-  const [activeTitle, setActiveTitle] = useState<string>('新对话 · 今日晨报');
+  const [activeTitle, setActiveTitle] = useState<string>('O-Agent · 今日订单工作台');
 
   const [briefing, setBriefing] = useState<Reply | null>(null);
   const [loadingBriefing, setLoadingBriefing] = useState(false);
@@ -156,14 +97,7 @@ export const App: React.FC = () => {
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
 
   const [inputText, setInputText] = useState('');
-  const [showBatchInput, setShowBatchInput] = useState(false);
-  const [uploadBatchId, setUploadBatchId] = useState('');
   const [isDragging, setIsDragging] = useState(false);
-
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<DrawerTab>('detail');
-  const [drawerStore, setDrawerStore] = useState<DrawerStore>({});
-  const [hasDrawerUnread, setHasDrawerUnread] = useState(false);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -224,37 +158,6 @@ export const App: React.FC = () => {
     el.style.height = `${Math.min(el.scrollHeight, 150)}px`;
   }, [inputText]);
 
-  const applyReplySideEffects = useCallback(
-    (reply: Reply, autoOpenDrawer: boolean) => {
-      if (reply.drawer_hint) {
-        const patch = parseDrawerPatch(reply.drawer_hint);
-        setDrawerStore((prev) => ({ ...prev, ...patch }));
-        setDrawerTab(reply.drawer_hint.tab);
-        if (autoOpenDrawer) {
-          setDrawerOpen(true);
-          setHasDrawerUnread(false);
-        } else {
-          setHasDrawerUnread(true);
-        }
-      }
-      if (reply.feishu_event) {
-        setDrawerStore((prev) => {
-          const existing = prev.feishu?.events ?? [];
-          const next = [
-            reply.feishu_event!,
-            ...existing.filter(
-              (ev) =>
-                reply.feishu_event?.id === undefined ||
-                ev.id !== reply.feishu_event.id,
-            ),
-          ];
-          return { ...prev, feishu: { events: next } };
-        });
-      }
-    },
-    [],
-  );
-
   const refreshSessionsList = useCallback(async (targetRole: Role, gen: number) => {
     try {
       const res = await getSessions(targetRole);
@@ -273,13 +176,12 @@ export const App: React.FC = () => {
         const rep = await getBriefing(targetRole);
         if (roleGenRef.current !== gen) return;
         setBriefing(rep);
-        applyReplySideEffects(rep, false);
       } catch (err) {
         if (roleGenRef.current !== gen) return;
         const msg =
           err instanceof ApiError
             ? err.message
-            : '暂时无法连接 AI 智能体服务，请确认后端 8098 端口已启动。';
+            : '暂时无法连接 O-Agent 智能体服务，请确认后端 8098 端口已启动。';
         setBriefingError(msg);
         setBriefing(null);
       } finally {
@@ -288,20 +190,17 @@ export const App: React.FC = () => {
         }
       }
     },
-    [applyReplySideEffects],
+    [],
   );
 
   // Load briefing & sessions whenever role changes (strictly resets session)
   useEffect(() => {
     const gen = ++roleGenRef.current;
     setActiveSessionId('');
-    setActiveTitle('新对话 · 今日晨报');
+    setActiveTitle('O-Agent · 今日订单工作台');
     setMessages([]);
     setSessions([]);
-    setDrawerStore({});
-    setHasDrawerUnread(false);
-    setUploadBatchId('');
-    setShowBatchInput(false);
+    setInputText('');
     setBusyActionId(null);
     setSending(false);
 
@@ -312,25 +211,15 @@ export const App: React.FC = () => {
   const handleRoleChange = (nextRole: Role) => {
     if (nextRole === role) return;
     setRole(nextRole);
-    pushToast(`已切换至「${ROLE_MAP[nextRole].shortLabel}」，已重置当前会话`, 'info');
+    pushToast(`已切换至「${ROLE_MAP[nextRole].shortLabel}」权限视角`, 'info');
   };
 
   const handleNewChat = () => {
     const gen = roleGenRef.current;
     setActiveSessionId('');
-    setActiveTitle('新对话 · 今日晨报');
+    setActiveTitle('O-Agent · 今日订单工作台');
     setMessages([]);
     setInputText('');
-    void loadBriefingForRole(role, gen);
-  };
-
-  const handleRefreshBriefing = () => {
-    const gen = roleGenRef.current;
-    if (messages.length > 0) {
-      setActiveSessionId('');
-      setActiveTitle('新对话 · 今日晨报');
-      setMessages([]);
-    }
     void loadBriefingForRole(role, gen);
   };
 
@@ -344,17 +233,6 @@ export const App: React.FC = () => {
       setActiveTitle(data.session.title || '历史对话');
       const loadedMsgs = Array.isArray(data.messages) ? data.messages : [];
       setMessages(loadedMsgs);
-
-      // Restore latest drawer_hint from session messages if present
-      for (let i = loadedMsgs.length - 1; i >= 0; i--) {
-        const hint = loadedMsgs[i].reply?.drawer_hint;
-        if (hint) {
-          setDrawerStore((prev) => ({ ...prev, ...parseDrawerPatch(hint) }));
-          setDrawerTab(hint.tab);
-          setHasDrawerUnread(true);
-          break;
-        }
-      }
     } catch (err) {
       pushToast(
         err instanceof Error ? err.message : '加载历史对话失败',
@@ -378,7 +256,7 @@ export const App: React.FC = () => {
       setInputText('');
     }
     if (messages.length === 0) {
-      setActiveTitle(text.length > 24 ? `${text.slice(0, 24)}…` : text);
+      setActiveTitle(text.length > 26 ? `${text.slice(0, 26)}…` : text);
     }
 
     setMessages((prev) => [
@@ -400,7 +278,6 @@ export const App: React.FC = () => {
           reply,
         },
       ]);
-      applyReplySideEffects(reply, true);
       void refreshSessionsList(role, gen);
     } catch (err) {
       if (roleGenRef.current !== gen) return;
@@ -439,10 +316,10 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleExecuteAction = async (action: Action, resolvedPayload: Obj) => {
+  // Used exclusively for downloading generated spreadsheet attachments (.xlsx / .csv)
+  const handleDownloadAttachment = async (action: Action, resolvedPayload: Obj) => {
     if (busyActionId || sending) return;
 
-    // 1) Direct authenticated Blob download when payload carries download_url
     const directUrl = getDirectDownloadUrl(resolvedPayload);
     if (directUrl) {
       setBusyActionId(action.action_id);
@@ -456,7 +333,7 @@ export const App: React.FC = () => {
               ? (resolvedPayload.body as Obj)
               : undefined,
         });
-        pushToast(`已开始下载：${filename}`, 'success');
+        pushToast(`已开始下载表单：${filename}`, 'success');
       } catch (err) {
         pushToast(
           err instanceof Error ? err.message : '文件下载失败',
@@ -468,24 +345,8 @@ export const App: React.FC = () => {
       return;
     }
 
-    // 2) Standard /api/agent/action dispatch
     const gen = roleGenRef.current;
     setBusyActionId(action.action_id);
-    const nowIso = new Date().toISOString();
-
-    if (messages.length === 0) {
-      setActiveTitle(action.label);
-    }
-
-    setMessages((prev) => [
-      ...prev,
-      {
-        role: 'user',
-        content: `执行操作：${action.label}`,
-        created_at: nowIso,
-      },
-    ]);
-
     try {
       const reply = await sendAction(
         role,
@@ -504,55 +365,18 @@ export const App: React.FC = () => {
           reply,
         },
       ]);
-      applyReplySideEffects(reply, true);
       void refreshSessionsList(role, gen);
-
-      // If this was an export action and reply contains a download_url, trigger authenticated Blob download
-      if (action.endpoint_action === 'export') {
-        const returnedUrl = findDownloadUrlInReply(reply);
-        if (returnedUrl) {
-          try {
-            const filename = await downloadWithRole(role, returnedUrl);
-            pushToast(`已导出并开始下载：${filename}`, 'success');
-          } catch (dlErr) {
-            pushToast(
-              dlErr instanceof Error ? dlErr.message : '自动下载失败，请点击卡片按钮重试',
-              'error',
-            );
-          }
-        }
+      const returnedUrl = findDownloadUrlInReply(reply);
+      if (returnedUrl) {
+        const filename = await downloadWithRole(role, returnedUrl);
+        pushToast(`已生成并下载：${filename}`, 'success');
       }
     } catch (err) {
       if (roleGenRef.current !== gen) return;
-      const errMsg =
-        err instanceof Error ? err.message : '操作执行失败，请稍后重试';
-      pushToast(errMsg, 'error');
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          content: errMsg,
-          created_at: new Date().toISOString(),
-          reply: {
-            session_id: activeSessionId,
-            assistant_message: errMsg,
-            agent_tag: 'Agent 2 执行风控',
-            tool_traces: [],
-            cards: [
-              {
-                card_type: 'error',
-                title: '操作未执行',
-                summary: errMsg,
-                badges: [err instanceof ApiError ? `HTTP ${err.status}` : '错误'],
-                metrics: [],
-                options: [],
-                actions: [],
-              },
-            ],
-            suggested_prompts: [],
-          },
-        },
-      ]);
+      pushToast(
+        err instanceof Error ? err.message : '导出文件失败，请稍后重试',
+        'error',
+      );
     } finally {
       if (roleGenRef.current === gen) {
         setBusyActionId(null);
@@ -568,25 +392,26 @@ export const App: React.FC = () => {
       !lower.endsWith('.xls') &&
       !lower.endsWith('.csv')
     ) {
-      pushToast('仅支持上传 Excel / CSV 文件（.xlsx / .xls / .csv）', 'error');
+      pushToast('仅支持发送 Excel / CSV 表单（.xlsx / .xls / .csv）', 'error');
       return;
     }
 
     const gen = roleGenRef.current;
     const nowIso = new Date().toISOString();
-    const batchTrim = uploadBatchId.trim();
+    const note = inputText.trim();
+    if (note) {
+      setInputText('');
+    }
 
     if (messages.length === 0) {
-      setActiveTitle(`上传分析 · ${file.name}`);
+      setActiveTitle(`发送表单 · ${file.name}`);
     }
 
     setMessages((prev) => [
       ...prev,
       {
         role: 'user',
-        content: batchTrim
-          ? `已上传文件（指定批次 #${batchTrim}）`
-          : '已上传表格文件，请自动解析并给出处置建议',
+        content: note || '已发送业务表单，请按我的岗位职责自动识别并处理',
         uploaded_file: file.name,
         created_at: nowIso,
       },
@@ -598,12 +423,11 @@ export const App: React.FC = () => {
         role,
         activeSessionId,
         file,
-        batchTrim || undefined,
+        undefined,
+        note || undefined,
       );
       if (roleGenRef.current !== gen) return;
       setActiveSessionId(reply.session_id);
-      setUploadBatchId('');
-      setShowBatchInput(false);
       setMessages((prev) => [
         ...prev,
         {
@@ -613,12 +437,11 @@ export const App: React.FC = () => {
           reply,
         },
       ]);
-      applyReplySideEffects(reply, true);
       void refreshSessionsList(role, gen);
     } catch (err) {
       if (roleGenRef.current !== gen) return;
       const errMsg =
-        err instanceof Error ? err.message : '文件上传分析失败，请重试';
+        err instanceof Error ? err.message : '表单解析失败，请重试';
       pushToast(errMsg, 'error');
       setMessages((prev) => [
         ...prev,
@@ -634,9 +457,9 @@ export const App: React.FC = () => {
             cards: [
               {
                 card_type: 'error',
-                title: '表格解析受阻',
+                title: '表单识别受阻',
                 summary: errMsg,
-                badges: [err instanceof ApiError ? `HTTP ${err.status}` : '上传异常'],
+                badges: [err instanceof ApiError ? `HTTP ${err.status}` : '上传提示'],
                 metrics: [],
                 options: [],
                 actions: [],
@@ -653,7 +476,7 @@ export const App: React.FC = () => {
     }
   };
 
-  // Drag & drop handlers across the whole main workspace
+  // Drag & drop handlers across the whole conversation canvas
   const handleDragEnter = (e: React.DragEvent) => {
     e.preventDefault();
     dragCounterRef.current += 1;
@@ -692,20 +515,11 @@ export const App: React.FC = () => {
     }
   };
 
-  const openDrawerTo = (hint?: Drawer) => {
-    if (hint) {
-      setDrawerStore((prev) => ({ ...prev, ...parseDrawerPatch(hint) }));
-      setDrawerTab(hint.tab);
-    }
-    setDrawerOpen(true);
-    setHasDrawerUnread(false);
-  };
-
   const currentRoleMeta = ROLE_MAP[role];
 
   return (
     <div className="app-shell">
-      {/* Left Sidebar */}
+      {/* Left Sidebar: Role Identity + Conversation History */}
       <Sidebar
         collapsed={sidebarCollapsed}
         role={role}
@@ -713,33 +527,29 @@ export const App: React.FC = () => {
         activeSessionId={activeSessionId}
         health={health}
         healthOnline={healthOnline}
-        drawerOpen={drawerOpen}
-        hasDrawerUnread={hasDrawerUnread}
         onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
         onRoleChange={handleRoleChange}
         onNewChat={handleNewChat}
         onSelectSession={handleSelectSession}
         onOpenSettings={() => setSettingsOpen(true)}
-        onToggleDrawer={() => {
-          setDrawerOpen((v) => !v);
-          setHasDrawerUnread(false);
-        }}
       />
 
-      {/* Center Main Chat Area */}
+      {/* Center Pure Conversational Workspace */}
       <main
+        id="o-agent-chat-main"
         className={`chat-main ${isDragging ? 'is-dragging' : ''}`}
         onDragEnter={handleDragEnter}
         onDragLeave={handleDragLeave}
         onDragOver={handleDragOver}
         onDrop={handleDrop}
       >
-        {/* Top Clean Status Header */}
+        {/* Minimalist Header (zero toolbar button clutter) */}
         <header className="chat-header">
           <div className="chat-header-left">
             {sidebarCollapsed && (
               <button
                 type="button"
+                id="btn-expand-sidebar"
                 className="icon-btn"
                 title="展开左侧边栏"
                 onClick={() => setSidebarCollapsed(false)}
@@ -753,89 +563,60 @@ export const App: React.FC = () => {
               style={{
                 color: currentRoleMeta.accent,
                 borderColor: `${currentRoleMeta.accent}33`,
-                backgroundColor: `${currentRoleMeta.accent}0F`,
+                backgroundColor: `${currentRoleMeta.accent}12`,
               }}
             >
-              {currentRoleMeta.shortLabel}
+              当前身份：{currentRoleMeta.shortLabel}
             </span>
           </div>
 
           <div className="chat-header-right">
-            <button
-              type="button"
-              className="header-btn"
-              onClick={handleRefreshBriefing}
-              disabled={loadingBriefing}
-              title="回到并刷新今日晨报"
-            >
-              <RefreshCw
-                size={14}
-                className={loadingBriefing ? 'spin' : ''}
-              />
-              <span>刷新今日晨报</span>
-            </button>
-            <button
-              type="button"
-              className={`header-btn ${drawerOpen ? 'is-active' : ''}`}
-              onClick={() => {
-                setDrawerOpen((v) => !v);
-                setHasDrawerUnread(false);
-              }}
-              title="展开或收起右侧透明数据看板"
-            >
-              {drawerOpen ? (
-                <PanelRightClose size={15} />
-              ) : (
-                <PanelRightOpen size={15} />
-              )}
-              <span>{drawerOpen ? '收起看板' : '右侧看板'}</span>
-              {hasDrawerUnread && !drawerOpen && <span className="unread-dot" />}
-            </button>
+            <span className="feishu-target-pill">
+              发表单 + 对话即办 · 最终输出一张 PO LIST 对接飞书看板
+            </span>
           </div>
         </header>
 
-        {/* Drag Overlay */}
+        {/* Full-screen File Drag Overlay */}
         {isDragging && (
           <div className="drop-overlay">
             <div className="drop-overlay-card">
               <Upload size={34} />
-              <strong>松开鼠标，立即交给 AI 分析</strong>
+              <strong>松开鼠标，把表单直接发给 O-Agent</strong>
               <span>
-                自动识别客户 Line Level 订单表、修订日志（RevLog）或 PO List
-                出运核销表（.xlsx / .xls / .csv）
+                自动识别客户 Line Level 订单表、修订表（Revision Log）、工厂算柜返表或
+                PO List 核销表（.xlsx / .xls / .csv），按「{currentRoleMeta.name}」权限自动流转
               </span>
             </div>
           </div>
         )}
 
-        {/* Scrollable Chat / Briefing Canvas */}
+        {/* Scrollable Conversation Canvas */}
         <div className="chat-scroll">
           <div className="chat-container">
             {loadingSession ? (
               <div className="center-loading">
                 <Loader2 size={22} className="spin" />
-                <span>正在恢复历史对话与决策卡…</span>
+                <span>正在恢复对话记录…</span>
               </div>
             ) : messages.length === 0 ? (
-              /* WELCOME & DAILY BRIEFING */
+              /* CONVERSATIONAL WELCOME & ROLE BRIEFING */
               <div className="briefing-view">
                 <div className="briefing-hero">
                   <div className="briefing-hero-top">
                     <div className="ai-avatar large">
                       <Sparkles size={18} />
                     </div>
-                    <div>
+                    <div className="briefing-hero-body">
                       <div className="briefing-greeting">
-                        你好，{currentRoleMeta.name}
-                        {briefing?.agent_tag && (
-                          <span
-                            className={`agent-badge ${getAgentBadgeClass(
-                              briefing.agent_tag,
-                            )}`}
-                          >
-                            {briefing.agent_tag}
-                          </span>
-                        )}
+                        <span>你好，{currentRoleMeta.name}</span>
+                        <span
+                          className={`agent-badge ${getAgentBadgeClass(
+                            briefing?.agent_tag || 'Agent 2 执行风控',
+                          )}`}
+                        >
+                          {formatAgentDisplayName(briefing?.agent_tag)}
+                        </span>
                       </div>
                       <p className="briefing-role-desc">
                         {currentRoleMeta.description}
@@ -843,10 +624,28 @@ export const App: React.FC = () => {
                     </div>
                   </div>
 
+                  {/* How to interact with O-Agent in 1 glance */}
+                  <div className="how-to-chat-strip">
+                    <div className="how-to-item">
+                      <FileSpreadsheet size={15} className="how-to-icon" />
+                      <div>
+                        <strong>直接发送表单：</strong>
+                        <span>{currentRoleMeta.formsToDrop}</span>
+                      </div>
+                    </div>
+                    <div className="how-to-item">
+                      <MessageSquareText size={15} className="how-to-icon" />
+                      <div>
+                        <strong>直接对话交办：</strong>
+                        <span>{currentRoleMeta.dutiesHint}</span>
+                      </div>
+                    </div>
+                  </div>
+
                   {loadingBriefing ? (
                     <div className="briefing-skeleton">
                       <Loader2 size={16} className="spin" />
-                      <span>正在为你汇总今日供应链晨报与待拍板事项…</span>
+                      <span>O-Agent 正在为你梳理今日待办与预警…</span>
                     </div>
                   ) : briefingError ? (
                     <div className="briefing-error-box">
@@ -854,52 +653,51 @@ export const App: React.FC = () => {
                       <button
                         type="button"
                         className="btn-secondary"
-                        onClick={handleRefreshBriefing}
+                        onClick={() =>
+                          void loadBriefingForRole(role, roleGenRef.current)
+                        }
                       >
-                        <RefreshCw size={13} /> 重试加载晨报
+                        <RefreshCw size={13} /> 重试连接
                       </button>
                     </div>
-                  ) : briefing ? (
-                    <>
-                      <ToolTracesBar traces={briefing.tool_traces} />
-                      {briefing.assistant_message &&
-                        briefing.cards?.[0]?.summary !==
-                          briefing.assistant_message && (
-                          <MarkdownLite
-                            text={briefing.assistant_message}
-                            className="briefing-prose"
-                          />
-                        )}
-                    </>
+                  ) : briefing?.assistant_message &&
+                    briefing.cards?.[0]?.summary !==
+                      briefing.assistant_message ? (
+                    <MarkdownLite
+                      text={briefing.assistant_message}
+                      className="briefing-prose"
+                    />
                   ) : null}
                 </div>
 
-                {/* 6 One-Click Scenario Capsules (above the fold for instant onboarding) */}
+                {/* Natural Conversational Reply Starters */}
                 {briefing &&
                   briefing.suggested_prompts &&
                   briefing.suggested_prompts.length > 0 && (
                     <div className="scenario-section">
                       <div className="scenario-heading">
-                        <span>一键快捷场景 · 点一下直接让 AI 帮你办</span>
+                        <span>你可以直接对我说（点一下即发送，或直接拖入 Excel / CSV）：</span>
                       </div>
                       <div className="scenario-grid">
                         {briefing.suggested_prompts.slice(0, 6).map((prompt, idx) => (
                           <button
                             key={`${prompt}-${idx}`}
                             type="button"
+                            id={`starter-prompt-${idx}`}
                             className="scenario-capsule"
                             disabled={sending}
                             onClick={() => void handleSendMessage(prompt)}
                           >
-                            <span className="scenario-idx">{idx + 1}</span>
+                            <span className="scenario-quote">“</span>
                             <span className="scenario-text">{prompt}</span>
+                            <span className="scenario-quote">”</span>
                           </button>
                         ))}
                       </div>
                     </div>
                   )}
 
-                {/* Briefing Decision Cards (up to 3) */}
+                {/* Briefing Read-Only Summary Cards */}
                 {briefing && briefing.cards && briefing.cards.length > 0 && (
                   <div className="briefing-cards">
                     {briefing.cards.map((card, idx) => (
@@ -908,8 +706,7 @@ export const App: React.FC = () => {
                         card={card}
                         currentRole={role}
                         busyActionId={busyActionId}
-                        onExecuteAction={handleExecuteAction}
-                        onSwitchRoleHint={handleRoleChange}
+                        onExecuteAction={handleDownloadAttachment}
                       />
                     ))}
                   </div>
@@ -941,10 +738,8 @@ export const App: React.FC = () => {
 
                   const rep = msg.reply;
                   const cards = rep?.cards ?? [];
-                  const traces = rep?.tool_traces ?? [];
                   const prompts = rep?.suggested_prompts ?? [];
                   const agentTag = rep?.agent_tag || 'Agent 2 执行风控';
-                  const drawerHint = rep?.drawer_hint;
                   const feishuEv = rep?.feishu_event;
 
                   return (
@@ -959,26 +754,9 @@ export const App: React.FC = () => {
                               agentTag,
                             )}`}
                           >
-                            {agentTag}
+                            {formatAgentDisplayName(agentTag)}
                           </span>
-                          {drawerHint && (
-                            <button
-                              type="button"
-                              className="drawer-jump-pill"
-                              onClick={() => openDrawerTo(drawerHint)}
-                            >
-                              {drawerHint.tab === 'packing' && <Box size={12} />}
-                              {drawerHint.tab === 'detail' && <Table2 size={12} />}
-                              {drawerHint.tab === 'tower' && <Compass size={12} />}
-                              {drawerHint.tab === 'feishu' && <Bell size={12} />}
-                              <span>
-                                查看右侧{DRAWER_TAB_LABEL[drawerHint.tab] || '看板'}
-                              </span>
-                            </button>
-                          )}
                         </div>
-
-                        <ToolTracesBar traces={traces} />
 
                         {(rep?.assistant_message || msg.content) && (
                           <div className="assistant-bubble">
@@ -996,35 +774,29 @@ export const App: React.FC = () => {
                                 card={card}
                                 currentRole={role}
                                 busyActionId={busyActionId}
-                                onExecuteAction={handleExecuteAction}
-                                onSwitchRoleHint={handleRoleChange}
+                                onExecuteAction={handleDownloadAttachment}
                               />
                             ))}
                           </div>
                         )}
 
                         {feishuEv && (
-                          <button
-                            type="button"
-                            className="feishu-receipt-pill"
-                            onClick={() => {
-                              setDrawerTab('feishu');
-                              setDrawerOpen(true);
-                              setHasDrawerUnread(false);
-                            }}
-                          >
+                          <div className="feishu-receipt-pill is-static">
                             <Bell size={13} />
                             <span>
-                              飞书协同已推送：{feishuEv.action}（批次 #
-                              {feishuEv.batch_id} · {formatBatchStatus(feishuEv.status)}）
+                              飞书看板协同事件已记录：{feishuEv.action}
+                              {feishuEv.batch_id
+                                ? `（批次 #${feishuEv.batch_id} · ${formatBatchStatus(
+                                    feishuEv.status,
+                                  )}）`
+                                : ''}
                             </span>
-                            <span className="pill-link">查看记录</span>
-                          </button>
+                          </div>
                         )}
 
                         {isLastAssistant && prompts.length > 0 && (
                           <div className="followup-bar">
-                            <span className="followup-label">下一步你可以问</span>
+                            <span className="followup-label">你可以接着对我说</span>
                             <div className="followup-pills">
                               {prompts.map((p, pIdx) => (
                                 <button
@@ -1052,7 +824,7 @@ export const App: React.FC = () => {
                     </div>
                     <div className="thinking-pill">
                       <Loader2 size={14} className="spin" />
-                      <span>正在调用确定性供应链引擎计算并生成方案卡…</span>
+                      <span>O-Agent 正在核对表单与供应链规则…</span>
                     </div>
                   </div>
                 )}
@@ -1063,37 +835,13 @@ export const App: React.FC = () => {
           </div>
         </div>
 
-        {/* Minimalist Bottom Composer */}
+        {/* Pure Chat + File-Send Composer */}
         <div className="composer-wrap">
           <div className="composer-inner">
-            {showBatchInput && (
-              <div className="batch-tag-bar">
-                <Hash size={13} />
-                <span>上传 PO List 拆柜核销时可选填目标批次号：</span>
-                <input
-                  type="text"
-                  value={uploadBatchId}
-                  onChange={(e) =>
-                    setUploadBatchId(e.target.value.replace(/[^\d]/g, ''))
-                  }
-                  placeholder="如 260（留空则自动识别订单/修订表）"
-                />
-                <button
-                  type="button"
-                  className="icon-btn tiny"
-                  onClick={() => {
-                    setShowBatchInput(false);
-                    setUploadBatchId('');
-                  }}
-                >
-                  <X size={13} />
-                </button>
-              </div>
-            )}
-
             <div className="composer-box">
               <input
                 ref={fileInputRef}
+                id="file-upload-input"
                 type="file"
                 accept=".xlsx,.xls,.csv"
                 className="hidden-input"
@@ -1105,42 +853,34 @@ export const App: React.FC = () => {
               />
               <button
                 type="button"
-                className="composer-icon-btn"
-                title="上传 Excel / CSV（支持客户订单表、修订表或 PO List 核销表）"
+                id="btn-attach-file"
+                className="composer-attach-btn"
+                title="发送 Excel / CSV 表单给 O-Agent（也支持直接把文件拖入聊天窗口）"
                 disabled={sending}
                 onClick={() => fileInputRef.current?.click()}
               >
-                <Paperclip size={18} />
-              </button>
-
-              <button
-                type="button"
-                className={`composer-batch-toggle ${
-                  showBatchInput || uploadBatchId ? 'is-active' : ''
-                }`}
-                title="上传 PO List 核销表时指定批次号"
-                onClick={() => setShowBatchInput((v) => !v)}
-              >
-                <Hash size={13} />
-                <span>{uploadBatchId ? `#${uploadBatchId}` : '核销批次'}</span>
+                <Paperclip size={17} />
+                <span>发表单</span>
               </button>
 
               <textarea
                 ref={textareaRef}
+                id="chat-composer-input"
                 rows={1}
                 value={inputText}
                 disabled={sending}
                 onChange={(e) => setInputText(e.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder="说一句大白话（如「试算 260 装柜」「查 PO 0130813953」），或拖入 Excel…"
+                placeholder={currentRoleMeta.placeholder}
               />
 
               <button
                 type="button"
+                id="btn-send-message"
                 className="send-btn"
                 disabled={sending || !inputText.trim()}
                 onClick={() => void handleSendMessage()}
-                title="发送 (Enter)"
+                title="发送给 O-Agent (Enter)"
               >
                 {sending ? (
                   <Loader2 size={16} className="spin" />
@@ -1150,28 +890,12 @@ export const App: React.FC = () => {
               </button>
             </div>
             <div className="composer-hint">
-              Enter 发送 · Shift+Enter 换行 · 支持拖拽上传 .xlsx / .xls / .csv ·
-              生产锁单受 423 防覆盖保护
+              直接发 Excel / CSV 表单或输入大白话（Enter 发送 · Shift+Enter 换行） ·
+              当前岗位「{currentRoleMeta.name}」权限自动生效 · 已锁单批次受防误改保护
             </div>
           </div>
         </div>
       </main>
-
-      {/* Right Collapsible Transparent Light Drawer */}
-      <DrawerPanel
-        open={drawerOpen}
-        activeTab={drawerTab}
-        store={drawerStore}
-        role={role}
-        onClose={() => setDrawerOpen(false)}
-        onSelectTab={(tab) => setDrawerTab(tab)}
-        onAskAi={(prompt) => {
-          void handleSendMessage(prompt);
-        }}
-        onUpdateStore={(patch) =>
-          setDrawerStore((prev) => ({ ...prev, ...patch }))
-        }
-      />
 
       {/* LLM Config Modal */}
       <LlmConfigModal

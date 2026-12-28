@@ -31,7 +31,11 @@ echo   -^> Docs:  http://127.0.0.1:%PORT%/docs
 powershell -NoProfile -Command "$ips = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' -and $_.PrefixOrigin -ne 'WellKnown' -and $_.InterfaceAlias -notmatch 'VMware|VirtualBox|vEthernet|WSL|Hyper-V|Loopback' }; if ($ips) { foreach ($ip in $ips) { Write-Host ('  -> LAN:   http://' + $ip.IPAddress + ':%PORT%  [' + $ip.InterfaceAlias + ']') } } else { Write-Host '  [INFO] No physical LAN IPv4 address detected; use Local URL above.' }; exit 0"
 echo.
 
-if exist "frontend\dist\index.html" goto :frontend_ready
+if not exist "frontend\dist\index.html" goto :build_frontend
+powershell -NoProfile -Command "$dist = (Get-Item 'frontend\dist\index.html').LastWriteTimeUtc; $newer = Get-ChildItem -Path 'frontend\src','frontend\index.html' -Recurse -File | Where-Object { $_.LastWriteTimeUtc -gt $dist } | Select-Object -First 1; if ($newer) { exit 1 }; exit 0"
+if not errorlevel 1 goto :frontend_ready
+
+:build_frontend
 echo [1/2] Building frontend static bundle ^(frontend\dist^)...
 pushd frontend
 if not exist "node_modules" call npm install --no-audit --no-fund
@@ -46,7 +50,7 @@ popd
 goto :start_server
 
 :frontend_ready
-echo [1/2] Frontend bundle ready [frontend\dist].
+echo [1/2] Frontend bundle up to date [frontend\dist].
 
 :start_server
 echo [2/2] Starting Phoenix SCM v3 on http://0.0.0.0:%PORT% ^(polling /health until 200 OK^)...

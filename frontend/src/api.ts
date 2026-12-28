@@ -151,6 +151,7 @@ export function uploadFile(
   sessionId: string,
   file: File,
   batchId?: number | string,
+  message?: string,
 ): Promise<Reply> {
   const form = new FormData();
   form.append('file', file);
@@ -158,6 +159,9 @@ export function uploadFile(
   form.append('role', role);
   if (batchId !== undefined && batchId !== null && String(batchId).trim() !== '') {
     form.append('batch_id', String(batchId).trim());
+  }
+  if (message && message.trim() !== '') {
+    form.append('message', message.trim());
   }
   return requestJson<Reply>('/api/agent/upload', role, {
     method: 'POST',

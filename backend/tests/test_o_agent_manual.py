@@ -1,0 +1,304 @@
+"""End-to-end tests for Manual v2.1 O-Agent pure-conversational workflows:
+- Single Final PO LIST for Feishu Kanban + 7-role RBAC & price stripping
+- 7-class daily SLA warnings & role isolation
+- Smart Factory Return Sheet (.xlsx / .csv) auto-detection & SKU-based chat writeback
+- Forward dual-stage D7 + Retail Link Revision Log & dual-track BV inspection + payment slip
+- Reverse flows: Mini D7 rejection -> re-plan -> lock, 5-step PO cancellation + allocation release, and OTIF 5-step delay/shortage loop
+"""
+
+import csv
+import sys
+from io import BytesIO, StringIO
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+import openpyxl
+
+from backend.tests.test_agent import (
+    CORE,
+    ROLES,
+    assert_reply_shape,
+    baseline,  # noqa: F401 - pytest fixture
+    blob,
+    chat,
+    client,  # noqa: F401 - pytest fixture
+    core_batch,
+    ok,
+    upload,
+    xlsx,
+)
+
+
+def _find_batch_by(c, *, status=None, factory=None, category=None, role="ops_tang"):
+    batches = ok(c.get(CORE + "batches", headers={"X-Role": role}))
+    for b in batches:
+        if status and b["status"] != status:
+            continue
+        if factory and b["factory"] != factory:
+            continue
+        if category and b["category"] != category:
+            continue
+        return b
+    return None
+
+
+def test_final_po_list_permissions_export_and_feishu_sync(client):
+    # 1. Ops, Approver, and Exec Boss can generate Final PO LIST via natural chat
+    for r in ("ops_tang", "approver_mini", "exec_boss"):
+        rep = chat(client, r, "输出最终版 PO LIST 对接飞书")
+        assert_reply_shape(rep, r)
+        assert rep["cards"][0]["card_type"] == "receipt"
+        assert "最终版 PO LIST" in rep["cards"][0]["title"]
+        dl_urls = [a["payload"].get("download_url", "") for a in rep["cards"][0]["actions"]]
+        assert any("/api/core/export/po_list" in u and "fmt=xlsx" in u for u in dl_urls)
+        assert any("/api/core/export/po_list" in u and "fmt=csv" in u for u in dl_urls)
+
+    # 2. Core JSON structure, Manual §1 7 PO statuses, and strict zero-price guarantee
+    po_data = ok(client.get(CORE + "feishu/po-list", headers={"X-Role": "ops_tang"}))
+    assert po_data["total_lines"] > 0
+    assert len(po_data["columns"]) == 29
+    assert len(po_data["feishu_bitable_records"]) == po_data["total_lines"]
+    valid_statuses = {
+        "📥 已接收",
+        "🧮 算柜中",
+        "🔄 调整中",
+        "🏭 已下要货单",
+        "🔍 待验货",
+        "📦 已出运",
+        "❌ 已取消",
+    }
+    for row in po_data["rows"]:
+        assert row["po_status"] in valid_statuses
+        assert row["close_date"] >= row["ship_date_final"]
+    dumped = blob(po_data).lower()
+    for forbidden in ("fob", "store_cost", "net_fob", "unit_price", "开票价"):
+        assert forbidden not in dumped
+
+    # 3. Category isolation for Doc roles
+    gan_data = ok(client.get(CORE + "feishu/po-list", headers={"X-Role": "doc_gan"}))
+    assert gan_data["total_lines"] > 0
+    assert all(r["category_cn"] == "自行车" for r in gan_data["rows"])
+
+    he_data = ok(client.get(CORE + "feishu/po-list", headers={"X-Role": "doc_he"}))
+    assert he_data["total_lines"] > 0
+    assert all(r["category_cn"] != "自行车" for r in he_data["rows"])
+
+    # 4. Factory roles strictly blocked (403 on core API, error card in chat)
+    for fac_role in ("factory_yc", "factory_df"):
+        assert client.get(CORE + "feishu/po-list", headers={"X-Role": fac_role}).status_code == 403
+        assert client.get(CORE + "export/po_list?fmt=xlsx", headers={"X-Role": fac_role}).status_code == 403
+        assert client.post(CORE + "feishu/sync-po-list", headers={"X-Role": fac_role}, json={}).status_code == 403
+        fac_rep = chat(client, fac_role, "输出最终版 PO LIST 对接飞书")
+        assert_reply_shape(fac_rep, fac_role)
+        assert fac_rep["cards"][0]["card_type"] == "error"
+
+    # 5. Export .xlsx (2 sheets) and .csv (UTF-8 BOM)
+    rx = client.get(CORE + "export/po_list?fmt=xlsx", headers={"X-Role": "ops_tang"})
+    assert rx.status_code == 200
+    wb = openpyxl.load_workbook(BytesIO(rx.content), read_only=True)
+    assert wb.sheetnames == ["最终版PO_LIST(飞书看板)", "飞书看板对接说明"]
+    wb.close()
+
+    rc = client.get(CORE + "export/po_list?fmt=csv", headers={"X-Role": "ops_tang"})
+    assert rc.status_code == 200
+    assert rc.content.startswith(b"\xef\xbb\xbf")
+    parsed_csv = list(csv.reader(StringIO(rc.content.decode("utf-8-sig"))))
+    assert len(parsed_csv) == po_data["total_lines"] + 1
+
+    # 6. Feishu Kanban sync via chat + exec_boss write-protection
+    sync_rep = chat(client, "ops_tang", "同步最终版 PO LIST 到飞书看板")
+    assert_reply_shape(sync_rep, "ops_tang")
+    assert sync_rep["feishu_event"] and sync_rep["feishu_event"]["action"] == "po_list_sync"
+    assert client.post(CORE + "feishu/sync-po-list", headers={"X-Role": "exec_boss"}, json={}).status_code == 403
+
+
+def test_seven_class_sla_warnings_and_role_isolation(client):
+    for r in ROLES:
+        rep = chat(client, r, "看看今日 7 类超期预警")
+        assert_reply_shape(rep, r)
+        assert rep["cards"][0]["card_type"] == "table"
+
+    yc_rows = ok(client.get(CORE + "sla-warnings", headers={"X-Role": "factory_yc"}))
+    for w in yc_rows:
+        assert w["type"] not in ("COO_WEEKLY", "MAIL_TIMEOUT", "D7_APPROVAL_TIMEOUT", "REVLOG_PENDING")
+        assert "丹凤" not in blob(w)
+
+    df_rows = ok(client.get(CORE + "sla-warnings", headers={"X-Role": "factory_df"}))
+    for w in df_rows:
+        assert w["type"] not in ("COO_WEEKLY", "MAIL_TIMEOUT", "D7_APPROVAL_TIMEOUT", "REVLOG_PENDING")
+        assert "悦驰" not in blob(w)
+
+
+def test_smart_factory_return_upload_and_sku_chat_feedback(client):
+    # 1. Approver locks batch 260 via plain chat, then YC factory drops return sheet (.xlsx) WITHOUT batch_id or line_id
+    if core_batch(client, 260)["status"] == "MINI_REVIEW":
+        chat(client, "approver_mini", "把 260 锁单")
+    b260 = core_batch(client, 260, "factory_yc")
+    assert b260["status"] == "LOCKED"
+    first_ln = b260["lines"][0]
+    new_qty = max(1, int(first_ln["qty"]) - 4)
+
+    sheet_bytes = xlsx(
+        [
+            ["PO号", "Item NBR", "实装数量"],
+            [first_ln["po"], first_ln["sku"], new_qty],
+        ],
+        title="YC算柜返表",
+    )
+    r_up = upload(client, "factory_yc", sheet_bytes, "悦驰算柜返表_260.xlsx")
+    rep_up = ok(r_up)
+    assert_reply_shape(rep_up, "factory_yc")
+    assert "工厂返表已自动回写" in rep_up["cards"][0]["title"]
+
+    po_260 = ok(client.get(CORE + "feishu/po-list?batch_id=260", headers={"X-Role": "ops_tang"}))
+    po_row = next(
+        r for r in po_260["rows"] if str(r["po_nbr"]) == str(first_ln["po"]) and str(r["item_number"]) == str(first_ln["sku"])
+    )
+    assert po_row["factory_actual_qty"] == new_qty
+    assert po_row["qty_final"] == new_qty
+
+    # 2. Conversational SKU-based feedback ("回填 260 <9-digit SKU> 实装 <qty>") and "全部按原数回填"
+    sku_rep = chat(client, "factory_yc", f"回填 260 {first_ln['sku']} 实装 {first_ln['qty']}")
+    assert_reply_shape(sku_rep, "factory_yc")
+    po_260_restored = ok(client.get(CORE + "feishu/po-list?batch_id=260", headers={"X-Role": "ops_tang"}))
+    po_row_restored = next(
+        r
+        for r in po_260_restored["rows"]
+        if str(r["po_nbr"]) == str(first_ln["po"]) and str(r["item_number"]) == str(first_ln["sku"])
+    )
+    assert po_row_restored["factory_actual_qty"] == first_ln["qty"]
+
+    all_rep = chat(client, "factory_yc", "260 全部按原数回填实装")
+    assert_reply_shape(all_rep, "factory_yc")
+
+    # 3. Ops drops a .csv Factory Return Sheet on a DRAFT/PLANNING batch to update planned quantities
+    draft_b = _find_batch_by(client, status="DRAFT", role="ops_tang") or _find_batch_by(
+        client, status="PLANNING", role="ops_tang"
+    )
+    assert draft_b is not None
+    draft_detail = core_batch(client, draft_b["batch_id"], "ops_tang")
+    d_ln = draft_detail["lines"][0]
+    csv_buf = StringIO()
+    writer = csv.writer(csv_buf)
+    writer.writerow(["PO", "SKU", "工厂算柜"])
+    writer.writerow([d_ln["po"], d_ln["sku"], int(d_ln["qty"]) + 2])
+    r_csv = upload(
+        client,
+        "ops_tang",
+        csv_buf.getvalue().encode("utf-8-sig"),
+        "DF算柜返表.csv",
+        message=f"按返表更新批次 {draft_b['batch_id']}",
+    )
+    rep_csv = ok(r_csv)
+    assert_reply_shape(rep_csv, "ops_tang")
+    assert "工厂返表已自动回写" in rep_csv["cards"][0]["title"]
+    draft_after = core_batch(client, draft_b["batch_id"], "ops_tang")
+    d_ln_after = next(x for x in draft_after["lines"] if x["line_id"] == d_ln["line_id"])
+    assert d_ln_after["qty"] == int(d_ln["qty"]) + 2
+
+
+def test_forward_dual_stage_revlog_and_dual_track_bv_payment(client):
+    if core_batch(client, 260)["status"] == "MINI_REVIEW":
+        chat(client, "approver_mini", "把 260 锁单")
+
+    # 1. Dual-stage D7 -> Retail Link Revision Log tracking
+    fac_deny = chat(client, "factory_yc", "登记 260 已提 Revision Log")
+    assert fac_deny["cards"][0]["card_type"] == "error"
+
+    sub_rep = chat(client, "ops_tang", "登记 260 已提 Revision Log")
+    assert_reply_shape(sub_rep, "ops_tang")
+    po_mid = ok(client.get(CORE + "feishu/po-list?batch_id=260", headers={"X-Role": "ops_tang"}))
+    assert all("已提RevLog待系统终审" in r["d7_revlog_status"] for r in po_mid["rows"])
+
+    app_rep = chat(client, "ops_tang", "260 的 Revision Log 终审通过")
+    assert_reply_shape(app_rep, "ops_tang")
+    po_done = ok(client.get(CORE + "feishu/po-list?batch_id=260", headers={"X-Role": "ops_tang"}))
+    assert all("RevLog系统终审已通过" in r["d7_revlog_status"] for r in po_done["rows"])
+
+    # 2. Dual-track BV inspection booking + ERP payment slip + invoice loop with strict role boundaries
+    cross_fac = chat(client, "factory_df", "260 货好申请验货")
+    assert cross_fac["cards"][0]["card_type"] == "error"
+
+    r1 = chat(client, "factory_yc", "260 货好申请验货")
+    assert_reply_shape(r1, "factory_yc")
+    assert r1["feishu_event"]["action"] == "bv_factory_ready"
+
+    doc_book_deny = chat(client, "doc_he", "预约 260 BV验货")
+    assert doc_book_deny["cards"][0]["card_type"] == "error"
+
+    r2 = chat(client, "ops_tang", "预约 260 BV验货")
+    assert_reply_shape(r2, "ops_tang")
+    assert r2["feishu_event"]["action"] == "bv_book_bv"
+
+    # BIKE doc cannot touch EBIKE batch 260 payment slip
+    wrong_doc = chat(client, "doc_gan", "登记 260 验货水单已付")
+    assert wrong_doc["cards"][0]["card_type"] == "error"
+
+    r3 = chat(client, "doc_he", "登记 260 验货水单已付")
+    assert_reply_shape(r3, "doc_he")
+    assert r3["feishu_event"]["action"] == "bv_upload_slip"
+
+    r4 = chat(client, "ops_tang", "260 水单已发BV并催票")
+    assert_reply_shape(r4, "ops_tang")
+    assert r4["feishu_event"]["action"] == "bv_send_bv_invoice"
+
+    r5 = chat(client, "ops_tang", "260 BV发票已回")
+    assert_reply_shape(r5, "ops_tang")
+    po_bv = ok(client.get(CORE + "feishu/po-list?batch_id=260", headers={"X-Role": "ops_tang"}))
+    assert all("发票已回" in r["bv_payment_status"] for r in po_bv["rows"])
+
+
+def test_reverse_flows_d7_reject_po_cancel_and_otif_delay(client):
+    # --- Reverse Flow 1: Mini rejects D7 -> PLANNING -> re-submit -> LOCKED ---
+    rev_batch = _find_batch_by(client, status="MINI_REVIEW", role="ops_tang")
+    if rev_batch is None:
+        cand = _find_batch_by(client, status="PLANNING", role="ops_tang") or _find_batch_by(
+            client, status="DRAFT", role="ops_tang"
+        )
+        assert cand is not None
+        chat(client, "ops_tang", f"把 {cand['batch_id']} 提交锁单审批")
+        bid_rev = cand["batch_id"]
+    else:
+        bid_rev = rev_batch["batch_id"]
+
+    rej = chat(client, "approver_mini", f"不同意 {bid_rev} 方案退回重调，装柜率偏低")
+    assert_reply_shape(rej, "approver_mini")
+    assert core_batch(client, bid_rev)["status"] == "PLANNING"
+
+    po_adj = ok(client.get(CORE + f"feishu/po-list?batch_id={bid_rev}", headers={"X-Role": "ops_tang"}))
+    assert all(r["po_status"] == "🔄 调整中" for r in po_adj["rows"])
+
+    chat(client, "ops_tang", f"把 {bid_rev} 提交锁单审批")
+    assert core_batch(client, bid_rev)["status"] == "MINI_REVIEW"
+    chat(client, "approver_mini", f"把 {bid_rev} 锁单")
+    assert core_batch(client, bid_rev)["status"] == "LOCKED"
+
+    # --- Reverse Flow 3: OTIF 5-step delay & shortage loop (test on batch 260 before cancelling it) ---
+    s_rep = chat(client, "factory_yc", "260 缺料预计延期 5 天")
+    assert_reply_shape(s_rep, "factory_yc")
+    assert s_rep["feishu_event"]["action"] == "shortage_alert"
+
+    v_rep = chat(client, "doc_he", "260 已查有替代保期船期可按时出运")
+    assert_reply_shape(v_rep, "doc_he")
+    assert v_rep["feishu_event"]["action"] == "vessel_check"
+
+    d_rep = chat(client, "ops_tang", "诊断 260 延期风险")
+    assert_reply_shape(d_rep, "ops_tang")
+    assert "已核查" in blob(d_rep["cards"][0]["table"])
+
+    # --- Reverse Flow 2: 5-step PO Cancellation (staged on LOCKED for Ops, confirmed by Mini + writeoff release) ---
+    if core_batch(client, 260)["status"] != "LOCKED":
+        chat(client, "approver_mini", "把 260 锁单")
+    chat(client, "ops_tang", "帮 260 核销要货单")
+    staged = chat(client, "ops_tang", "客户邮件通知取消批次 260")
+    assert_reply_shape(staged, "ops_tang")
+    # Ops alone cannot immediately cancel a FROZEN/LOCKED batch — must stay LOCKED awaiting Mini
+    assert core_batch(client, 260)["status"] == "LOCKED"
+    assert staged["feishu_event"]["action"] == "cancel_requested"
+
+    confirmed = chat(client, "approver_mini", "确认取消批次 260")
+    assert_reply_shape(confirmed, "approver_mini")
+    assert core_batch(client, 260)["status"] == "CANCELLED"
+    po_canc = ok(client.get(CORE + "feishu/po-list?batch_id=260", headers={"X-Role": "ops_tang"}))
+    assert all(r["po_status"] == "❌ 已取消" for r in po_canc["rows"])

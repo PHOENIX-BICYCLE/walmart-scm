@@ -39,6 +39,14 @@ def events(db, role):
         if x.batch_id in ids
         and (
             role not in FACT
-            or x.data["action"] in ("lock", "feedback", "relock", "inspection")
+            or x.data["action"]
+            in (
+                "lock",
+                "feedback",
+                "relock",
+                "inspection",
+                "bv_factory_ready",
+                "shortage_alert",
+            )
         )
     ][:100]

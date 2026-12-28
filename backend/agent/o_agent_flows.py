@@ -1,0 +1,715 @@
+"""O-Agent conversational handlers for Manual v2.1 forward/reverse workflows,
+7-class SLA radar, smart factory return sheet upload, and Final PO LIST for Feishu Kanban.
+"""
+
+from __future__ import annotations
+
+import csv
+import re
+from collections import Counter
+from io import BytesIO, StringIO
+
+import openpyxl
+from fastapi import HTTPException
+
+from backend.core import batch_lock
+from backend.core import po_list as pl
+from backend.core.engines.excel_utils import clean_id
+
+from . import cards as C
+from .cards import BOSS, DOC, FACT, MINI, OPS, A, M
+
+
+def csv_bytes_to_xlsx_bytes(content: bytes) -> bytes | None:
+    """Allow users to drop .csv files anywhere an .xlsx workbook is expected."""
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            text = content.decode("gbk")
+        except UnicodeDecodeError:
+            return None
+    rows = list(csv.reader(StringIO(text)))
+    if not rows:
+        return None
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    for r in rows:
+        ws.append([int(c) if str(c).strip().isdigit() and len(str(c).strip()) <= 6 else c for c in r])
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def parse_factory_return_rows(content: bytes, filename: str = "") -> list[dict]:
+    """Detect and extract (po, sku, qty) rows from a factory return sheet (.xlsx or .csv)."""
+    raw = content
+    if filename.lower().endswith(".csv"):
+        conv = csv_bytes_to_xlsx_bytes(content)
+        if conv:
+            raw = conv
+    try:
+        wb = openpyxl.load_workbook(BytesIO(raw), data_only=True, read_only=True)
+    except Exception:  # noqa: BLE001
+        return []
+    try:
+        ws = wb.active
+        if hasattr(ws, "reset_dimensions"):
+            ws.reset_dimensions()
+        norm = lambda v: re.sub(r"[\W_]", "", str(v or "").lower())
+        po_aliases = {"po", "po号", "pono", "ponbr", "ponumber", "订单号", "订单编号", "采购单号", "采购订单"}
+        sku_aliases = {"sku", "item", "item号", "itemnbr", "itemnumber", "车型", "车型item", "item编码", "产品编码"}
+        qty_aliases = {
+            "factoryqty",
+            "实装",
+            "实装数",
+            "实装数量",
+            "工厂实装",
+            "工厂算柜",
+            "装柜数量",
+            "实际装柜",
+            "实装台数",
+            "回填数量",
+            "返表数量",
+            "工厂回填",
+        }
+        col_map: dict[str, int] = {}
+        hdr_row = -1
+        for r_idx, row in enumerate(ws.iter_rows(max_row=10, values_only=True)):
+            cand: dict[str, int] = {}
+            for c_idx, cell in enumerate(row):
+                nc = norm(cell)
+                if not nc:
+                    continue
+                if nc in po_aliases and "po" not in cand:
+                    cand["po"] = c_idx
+                elif nc in sku_aliases and "sku" not in cand:
+                    cand["sku"] = c_idx
+                elif nc in qty_aliases and "qty" not in cand:
+                    cand["qty"] = c_idx
+            if {"po", "sku", "qty"} <= set(cand):
+                col_map = cand
+                hdr_row = r_idx
+                break
+        if hdr_row < 0:
+            return []
+        items: list[dict] = []
+        for row in ws.iter_rows(min_row=hdr_row + 2, values_only=True):
+            if not row or not any(row):
+                continue
+            po_v = clean_id(row[col_map["po"]], 10) if col_map["po"] < len(row) else ""
+            sku_v = clean_id(row[col_map["sku"]]) if col_map["sku"] < len(row) else ""
+            q_raw = row[col_map["qty"]] if col_map["qty"] < len(row) else None
+            if q_raw is None or str(q_raw).strip() == "":
+                continue
+            try:
+                q_int = int(float(str(q_raw).strip()))
+            except ValueError:
+                continue
+            if po_v and sku_v and q_int >= 0:
+                items.append({"po": po_v, "sku": sku_v, "qty": q_int})
+        return items
+    finally:
+        wb.close()
+
+
+def infer_batches_from_po_sku_rows(turn, rows: list[dict]) -> list[int]:
+    """Match uploaded (po, sku) pairs to batches visible to the current role, prioritizing exact PO+SKU and role-appropriate status."""
+    vis = turn.visible_batches()
+    pair_set = {(str(r.get("po", "")), str(r.get("sku", ""))) for r in rows if r.get("po") and r.get("sku")}
+    po_set = {str(r.get("po", "")) for r in rows if r.get("po")}
+    sku_set = {str(r.get("sku", "")) for r in rows if r.get("sku")}
+    scored: list[tuple[tuple[int, int, int, int], int]] = []
+    for b in vis:
+        detail = turn.safe(
+            "batch_lock.batches",
+            "匹配批次明细",
+            lambda db, bid=b["batch_id"]: batch_lock.batches(db, turn.role, bid),
+            default=None,
+        )
+        if not detail:
+            continue
+        lines = detail.get("lines") or []
+        pair_hits = sum(1 for x in lines if (str(x["po"]), str(x["sku"])) in pair_set)
+        po_hits = sum(1 for x in lines if str(x["po"]) in po_set)
+        sku_hits = sum(1 for x in lines if str(x["sku"]) in sku_set)
+        if po_set and po_hits == 0:
+            continue
+        if pair_hits == 0 and po_hits == 0 and sku_hits == 0:
+            continue
+        st = detail.get("status")
+        if turn.role in FACT:
+            state_pref = 1 if st in ("LOCKED", "CHANGE_REQUESTED", "RELOCKED") else 0
+        else:
+            state_pref = 1 if st in ("DRAFT", "PLANNING", "UNLOCKED") else 0
+        scored.append(((pair_hits, po_hits, state_pref, sku_hits), int(b["batch_id"])))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [bid for _score, bid in scored]
+
+
+def handle_factory_return_upload(turn, rows: list[dict], filename: str, batch_id: int | None) -> bool:
+    """Process an uploaded Factory Return Sheet by auto-mapping (po, sku) -> line_id."""
+    role = turn.role
+    if not rows:
+        return False
+    target_bid = batch_id
+    if target_bid is None:
+        cands = infer_batches_from_po_sku_rows(turn, rows)
+        if cands:
+            target_bid = cands[0]
+    if target_bid is None:
+        return False
+
+    detail = turn.tool(
+        "batch_lock.batches",
+        "读取目标批次行",
+        lambda db: batch_lock.batches(db, role, target_bid),
+    )
+    q_map: dict[str, int] = {}
+    matched_preview: list[dict] = []
+    for ln in detail.get("lines") or []:
+        hit = next(
+            (r for r in rows if str(r["po"]) == str(ln["po"]) and str(r["sku"]) == str(ln["sku"])),
+            None,
+        )
+        if hit is None:
+            hit = next((r for r in rows if str(r["sku"]) == str(ln["sku"])), None)
+        if hit is not None:
+            q_map[str(ln["line_id"])] = int(hit["qty"])
+            matched_preview.append(
+                {
+                    "po": ln["po"],
+                    "sku": ln["sku"],
+                    "plan_qty": ln["qty"],
+                    "return_qty": int(hit["qty"]),
+                    "delta": int(hit["qty"]) - int(ln["qty"]),
+                }
+            )
+    if not q_map:
+        return False
+
+    st = detail.get("status")
+    if role in FACT:
+        if st not in ("LOCKED", "CHANGE_REQUESTED", "RELOCKED"):
+            raise HTTPException(409, f"批次 #{target_bid} 当前处于「{C.status_cn(st)}」，需待业务锁单后再由工厂正式回填实装数量")
+        act_type = "feedback"
+        res = turn.tool(
+            "batch_lock.transition",
+            "工厂算柜返表自动回填",
+            lambda db: batch_lock.transition(db, role, target_bid, "feedback", quantities=q_map),
+        )
+    elif role in (OPS, MINI) and st in ("DRAFT", "PLANNING", "UNLOCKED"):
+        act_type = "edit"
+        res = turn.tool(
+            "batch_lock.transition",
+            "按工厂返表更新算柜数量",
+            lambda db: batch_lock.transition(db, role, target_bid, "edit", quantities=q_map),
+        )
+    else:
+        raise HTTPException(
+            409,
+            f"批次 #{target_bid} 当前为「{C.status_cn(st)}」：已锁单批次请由对应工厂角色回填实装，或先申请解锁后再修改计划数",
+        )
+
+    has_delta = any(r["delta"] != 0 for r in matched_preview)
+    tbl = C.table(
+        [("po", "PO号"), ("sku", "Item NBR"), ("plan_qty", "原批次数量"), ("return_qty", "返表数量"), ("delta", "差异")],
+        matched_preview,
+    )
+    summary_txt = (
+        f"已自动识别「{filename}」为工厂算柜返表，并匹配回写批次 #{target_bid} 共 {len(q_map)} 行车型数量"
+        + ("（存在数量差异，业务运营需核对并制作 D7/D9 表报批）。" if has_delta else "（与计划数量完全一致）。")
+    )
+    turn.cards.append(
+        C.card(
+            "receipt",
+            f"工厂返表已自动回写 · 批次 #{target_bid}",
+            summary_txt,
+            badges=["返表自动识别", f"批次 {target_bid}", "工厂实装回填" if act_type == "feedback" else "规划数已更新"],
+            metrics=[
+                M("批次", target_bid),
+                M("匹配行数", len(q_map), "行", "success"),
+                M("返表总台数", sum(q_map.values()), "台"),
+                M("当前状态", C.status_cn(res["status"])),
+            ],
+            table_data=tbl,
+            actions=[],
+        )
+    )
+    turn.feishu_event = res.get("feishu_event")
+    turn.drawer = C.detail_drawer(f"批次 #{target_bid} 返表回写明细", tbl)
+    turn.ctx["batch_id"] = target_bid
+    turn.assistant = summary_txt
+    turn.tag = C.TAG_A2
+    if role in FACT:
+        turn.suggested = [f"{target_bid} 货好申请验货", f"看看 {target_bid} 批次走到哪个节点了", f"导出 {target_bid} 返表"]
+    else:
+        turn.suggested = [f"生成 {target_bid} 的 D7 修订表", f"把 {target_bid} 提交锁单审批", "输出最终版 PO LIST 对接飞书"]
+    return True
+
+
+def handle_po_list(turn, ent: dict, text: str) -> None:
+    """Build, preview, export, and optionally sync the Final PO LIST for Feishu Kanban."""
+    role = turn.role
+    bid = ent.get("batch_id") if ent.get("_batch_explicit") else None
+    market = "CA" if "加拿大" in text or "加区" in text else ("US" if "美国" in text or "美区" in text else None)
+    fac = ent.get("factory")
+    wants_sync = any(w in text for w in ("同步", "推送", "推到飞书", "发到飞书")) and role in (OPS, MINI, *DOC)
+
+    data = turn.tool(
+        "po_list.build_final_po_list",
+        "汇总最终版 PO LIST",
+        lambda db: pl.build_final_po_list(db, role, batch_id=bid, market=market, factory=fac),
+    )
+    sync_res = None
+    if wants_sync:
+        sync_res = turn.tool(
+            "po_list.sync_po_list_feishu",
+            "同步最终版 PO LIST 至飞书看板",
+            lambda db: pl.sync_po_list_feishu(db, role, batch_id=bid, market=market),
+        )
+        turn.feishu_event = sync_res.get("feishu_event")
+
+    qs_parts = []
+    if bid:
+        qs_parts.append(f"batch_id={bid}")
+    qs_xlsx = ("?" + "&".join([*qs_parts, "fmt=xlsx"])) if qs_parts else "?fmt=xlsx"
+    qs_csv = ("?" + "&".join([*qs_parts, "fmt=csv"])) if qs_parts else "?fmt=csv"
+
+    dl_xlsx = A(
+        f"dl-polist-xlsx-{bid or 'all'}",
+        "下载最终版 PO LIST (.xlsx)",
+        "primary",
+        "export",
+        {
+            "kind": "po_list",
+            "batch_id": bid,
+            "fmt": "xlsx",
+            "download_url": f"/api/core/export/po_list{qs_xlsx}",
+            "filename": f"FINAL_PO_LIST_{bid or 'ALL'}.xlsx",
+        },
+        role=role,
+    )
+    dl_csv = A(
+        f"dl-polist-csv-{bid or 'all'}",
+        "下载飞书多维表格导入版 (.csv)",
+        "secondary",
+        "export",
+        {
+            "kind": "po_list",
+            "batch_id": bid,
+            "fmt": "csv",
+            "download_url": f"/api/core/export/po_list{qs_csv}",
+            "filename": f"FINAL_PO_LIST_{bid or 'ALL'}.csv",
+        },
+        role=role,
+    )
+
+    preview_cols = [
+        ("po_status", "PO状态"),
+        ("market", "站点"),
+        ("factory_cn", "工厂"),
+        ("batch_id", "批次"),
+        ("po_nbr", "PO号"),
+        ("item_number", "Item NBR"),
+        ("destination_port", "目的港"),
+        ("qty_original", "原PO量"),
+        ("qty_final", "最终确认量"),
+        ("ship_date_final", "Ship Date"),
+        ("close_date", "Close Date"),
+        ("d7_revlog_status", "D7/RevLog"),
+        ("erp_order_no", "要货单核销"),
+        ("bv_payment_status", "验货付款"),
+        ("next_owner_action", "当前下一步"),
+    ]
+    tbl = C.table(preview_cols, data["rows"][:25])
+    sc = data["status_counts"]
+    status_str = " · ".join(f"{k} {v}行" for k, v in sc.items()) or "暂无记录"
+    sync_note = f"（{sync_res['mode_note']}）" if sync_res else ""
+    summary_txt = (
+        f"已为你汇总生成**最终版 PO LIST**（共 {data['total_lines']} 行 / {data['total_pos']} 个 PO / 最终确认 {data['total_qty_final']} 台）{sync_note}。"
+        f"状态分布：{status_str}。本表已整合收单校验、算柜返表、D7/RevLog 双阶状态、预测要货单核销、BV 验货与水单、产地证状态并剔除全部敏感价格，可直接导入或通过 API 对接飞书看板。"
+    )
+    turn.cards.append(
+        C.card(
+            "receipt",
+            "最终版 PO LIST（飞书看板标准对接表）",
+            summary_txt,
+            badges=[
+                "飞书看板唯一标准表",
+                f"{data['total_pos']} 个 PO",
+                f"{data['total_lines']} 行",
+                "已同步飞书载荷" if sync_res else "已脱敏无单价",
+            ],
+            metrics=[
+                M("覆盖 PO", data["total_pos"], "个", "success"),
+                M("订单总行数", data["total_lines"], "行"),
+                M("原 PO 总量", data["total_qty_orig"], "台"),
+                M("最终确认总量", data["total_qty_final"], "台", "success"),
+                M("覆盖批次", data["total_batches"], "批"),
+            ],
+            table_data=tbl,
+            actions=[dl_xlsx, dl_csv],
+        )
+    )
+    turn.drawer = C.detail_drawer("最终版 PO LIST 预览", tbl)
+    turn.assistant = summary_txt
+    turn.tag = C.TAG_A2
+    if role in (OPS, MINI, *DOC) and not wants_sync:
+        turn.suggested = ["同步最终版 PO LIST 到飞书看板", "看看今日 7 类超期预警", "查一下印尼产地证核销和缺口"]
+    else:
+        turn.suggested = ["看看今日 7 类超期预警", "今天有什么急事待拍板", "查看全链路控制塔"]
+
+
+def handle_sla_warnings(turn, ent: dict) -> None:
+    """Manual Chapter 11: Daily 7-class SLA warning check ('等谁、等什么、下一步说什么')."""
+    role = turn.role
+    rows = turn.tool(
+        "po_list.manual_sla_warnings",
+        "扫描手册 7 类超期与交期预警",
+        lambda db: pl.manual_sla_warnings(db, role),
+    )
+    by_level = Counter(r["level"].split()[0] for r in rows)
+    tbl = C.table(
+        [
+            ("level", "预警级别"),
+            ("batch_id", "批次"),
+            ("po", "代表PO"),
+            ("waiting_on", "当前在等谁"),
+            ("trigger", "预警原因与红线说明"),
+            ("action_prompt", "你可以直接对我说"),
+        ],
+        rows[:25],
+    )
+    summary_txt = (
+        f"按《沃尔玛供应链订单管理手册》第 11 章过完今日全部预警项：当前角色可见 **{len(rows)} 项**待跟进预警"
+        f"（🔴紧急 {by_level.get('🔴', 0)} 项 · 🟠下单交期 {by_level.get('🟠', 0)} 项 · 🟡提醒 {by_level.get('🟡', 0)} 项 · ⚪周更 {by_level.get('⚪', 0)} 项）。"
+        "建议优先把超期与临近 Close Date（Ship Date + 7 天）的事项按表内提示直接对我说一句话处理掉。"
+        if rows
+        else "今日全部 7 类预警项均无超期（无邮件超时、算柜超时、下单交期风险或临期验货单）。"
+    )
+    turn.cards.append(
+        C.card(
+            "table",
+            "今日 7 类关键节点与超期预警清单（手册第 11 章）",
+            summary_txt,
+            badges=["每日必过", f"共 {len(rows)} 项", C.ROLE_LABEL[role]],
+            metrics=[
+                M("预警总数", len(rows), "项", "warning" if rows else "success"),
+                M("紧急红灯", by_level.get("🔴", 0), "项", "danger" if by_level.get("🔴") else "success"),
+                M("下单预警", by_level.get("🟠", 0), "项", "warning" if by_level.get("🟠") else "normal"),
+                M("验货/D7提醒", by_level.get("🟡", 0), "项"),
+                M("产地证周更", by_level.get("⚪", 0), "项"),
+            ],
+            table_data=tbl,
+            actions=[],
+        )
+    )
+    turn.drawer = C.detail_drawer("7 类预警明细", tbl)
+    turn.assistant = summary_txt
+    turn.tag = C.TAG_A2
+    prompts = [r["action_prompt"] for r in rows[:3] if r.get("action_prompt")]
+    if role in C.ALLOW_PO_LIST and "输出最终版 PO LIST 对接飞书" not in prompts:
+        prompts.append("输出最终版 PO LIST 对接飞书")
+    turn.suggested = list(dict.fromkeys(prompts))[:4] or C.suggested_for(role)[:4]
+
+
+def handle_reject(turn, ent: dict, text: str, no_batch_fn) -> None:
+    """Reverse flow: Mini/Sandy disagrees with D7 → revert MINI_REVIEW to PLANNING."""
+    bid = ent.get("batch_id") or (ent.get("missing_batches") or [None])[0]
+    if not bid:
+        no_batch_fn(turn, "驳回退回重调")
+        return
+    res = turn.tool(
+        "po_list.reject_d7_review",
+        "驳回 D7 方案并退回重调",
+        lambda db: pl.reject_d7_review(db, turn.role, bid, reason=text),
+    )
+    summary_txt = (
+        f"已按反向流程将批次 #{bid} 从「待锁单审批」退回至「**规划中**」（原因记录：{res['reason']}）。"
+        "当前生产未锁单：业务运营可直接对我说「按最小改动算一下柜子」或直接按车型修改数量（如「把某 Item 改成 N 台」），重新生成 D7 后再次提交审批。"
+    )
+    turn.cards.append(
+        C.card(
+            "receipt",
+            f"方案已退回重调 · 批次 #{bid}",
+            summary_txt,
+            badges=["反向流程", "D7驳回重调", "状态：规划中"],
+            metrics=[
+                M("批次", bid),
+                M("当前状态", "规划中", tone="warning"),
+                M("当前总件数", res["qty"], "台"),
+                M("操作角色", C.ROLE_LABEL[turn.role]),
+            ],
+            actions=[],
+        )
+    )
+    turn.feishu_event = res.get("feishu_event")
+    turn.ctx["batch_id"] = bid
+    turn.assistant = summary_txt
+    turn.tag = C.TAG_A2
+    turn.suggested = [f"帮我算一下 {bid} 的柜子", f"生成 {bid} 的 D7 修订表", f"把 {bid} 提交锁单审批"]
+
+
+def handle_revlog_stage(turn, ent: dict, text: str, no_batch_fn) -> None:
+    """Dual-stage D7 email approval vs Retail Link Revision Log system submission & approval."""
+    bid = ent.get("batch_id") or (ent.get("missing_batches") or [None])[0]
+    if not bid:
+        no_batch_fn(turn, "登记 Revision Log 进度")
+        return
+    low = text.lower()
+    step = "approve" if any(w in low for w in ("终审", "通过", "approve", "ansumwi", "raksha")) else "submit"
+    ref = ent.get("evidence") or f"RevLog:{bid}"
+    res = turn.tool(
+        "po_list.record_revlog_stage",
+        "登记系统 Revision Log 双阶状态",
+        lambda db: pl.record_revlog_stage(db, turn.role, bid, step=step, ref=ref),
+    )
+    stage_label = "Retail Link 系统终审已通过" if step == "approve" else "已在 Retail Link 正式提交 Revision Log（待系统终审）"
+    summary_txt = (
+        f"已更新批次 #{bid} 的双阶段改单状态为：**{stage_label}**（单号：{res['ref']}）。"
+        + (
+            "D7 邮件与系统 Revision Log 双阶段已全部闭环，现可放心核销预测单并下发工厂要货单！"
+            if step == "approve"
+            else "注意手册提示：锁单审批人邮件同意 D7 后不能漏掉跟进系统终审，若超过 1 天未批请及时催办。"
+        )
+    )
+    turn.cards.append(
+        C.card(
+            "receipt",
+            f"Revision Log 双阶跟踪已更新 · 批次 #{bid}",
+            summary_txt,
+            badges=["D7+RevLog双阶防漏", f"批次 {bid}", "终审闭环" if step == "approve" else "已提待终审"],
+            metrics=[
+                M("批次", bid),
+                M("登记编号", res["ref"]),
+                M("当前阶段", "系统终审通过" if step == "approve" else "已提待终审", tone="success" if step == "approve" else "warning"),
+            ],
+            actions=[],
+        )
+    )
+    turn.feishu_event = res.get("feishu_event")
+    turn.ctx["batch_id"] = bid
+    turn.assistant = summary_txt
+    turn.tag = C.TAG_A2
+    turn.suggested = (
+        [f"帮 {bid} 核销要货单", "输出最终版 PO LIST 对接飞书"]
+        if step == "approve"
+        else [f"{bid} 的 Revision Log 终审通过", f"帮 {bid} 核销要货单", "输出最终版 PO LIST 对接飞书"]
+    )
+
+
+def handle_bv_flow(turn, ent: dict, text: str, no_batch_fn) -> None:
+    """Manual Chapter 7: Dual-track BV inspection booking & ERP payment / slip / invoice tracking."""
+    bid = ent.get("batch_id") or (ent.get("missing_batches") or [None])[0]
+    if not bid:
+        no_batch_fn(turn, "验货预约与付款水单流转")
+        return
+    low = text.lower()
+    if any(w in low for w in ("发票已回", "收到bv发票", "发票已收", "发票闭环")):
+        step = "invoice_closed"
+    elif any(w in low for w in ("发水单给bv", "水单已发", "催票", "催发票", "催bv")):
+        step = "send_bv_invoice"
+    elif any(w in low for w in ("水单已付", "转水单", "已转水单", "水单已出", "付款完成", "付款水单")):
+        step = "upload_slip"
+    elif any(w in low for w in ("提erp付款", "提交验货付款", "账单转单证", "申请验货付款")):
+        step = "submit_payment"
+    elif "预约" in low and ("bv" in low or "验货" in low):
+        step = "book_bv"
+    else:
+        step = "factory_ready"
+
+    res = turn.tool(
+        "po_list.advance_inspection_payment",
+        "推进验货预约与付款水单流转",
+        lambda db: pl.advance_inspection_payment(db, turn.role, bid, step=step, note=text),
+    )
+    next_hint_map = {
+        "factory_ready": f"下一步由**业务运营**在 Retail Link 提交 BV 预约（说「预约 {bid} BV验货」）。",
+        "book_bv": f"BV 账单生成后，请**单证**提 ERP 付款并转水单（单证可说「登记 {bid} 验货水单已付」）。",
+        "submit_payment": f"付款完成后，请**单证**转交水单（说「登记 {bid} 验货水单已付」）。",
+        "upload_slip": f"下一步由**业务运营**将水单邮件发给 BV 并催开正式发票（说「{bid} 水单已发BV并催票」）。",
+        "send_bv_invoice": f"验货完成后请**业务运营**登记结果（说「登记 {bid} 批次验货通过」），收到发票后说「{bid} BV发票已回」。",
+        "invoice_closed": f"批次 #{bid} 的 BV 验货付款与发票已闭环！",
+    }
+    summary_txt = (
+        f"批次 #{bid} 已登记：**{res['step_cn']}**（当前付款轨状态：{res['bill_status_cn']}）。"
+        f"红线提醒：订单 Ship Date 为 {res['ship_date']}，**Close Date 为 {res['close_date']}**（须提前 4 个工作日完成验货，否则产生额外费用或 PO 过期无法验货）。"
+        + next_hint_map.get(step, "")
+    )
+    turn.cards.append(
+        C.card(
+            "receipt",
+            f"验货与付款双轨进度已更新 · 批次 #{bid}",
+            summary_txt,
+            badges=["验货与付款分轨跟踪", f"批次 {bid}", res["bill_status_cn"]],
+            metrics=[
+                M("批次", bid),
+                M("本次节点", res["step_cn"]),
+                M("付款/水单状态", res["bill_status_cn"], tone="success" if step == "invoice_closed" else "warning"),
+                M("验货Close Date", res["close_date"], tone="warning"),
+                M("货好最晚红线", res["cargo_ready_deadline"]),
+            ],
+            actions=[],
+        )
+    )
+    turn.feishu_event = res.get("feishu_event")
+    turn.ctx["batch_id"] = bid
+    turn.assistant = summary_txt
+    turn.tag = C.TAG_A2
+    if turn.role in FACT:
+        turn.suggested = [f"看看 {bid} 批次走到哪个节点了", f"回填 {bid} 实装数量"]
+    elif turn.role in DOC:
+        turn.suggested = [f"查一下印尼产地证核销和缺口", "输出最终版 PO LIST 对接飞书"]
+    else:
+        follow = {
+            "factory_ready": f"预约 {bid} BV验货",
+            "book_bv": f"登记 {bid} 验货水单已付",
+            "upload_slip": f"{bid} 水单已发BV并催票",
+            "send_bv_invoice": f"登记 {bid} 批次验货通过",
+        }.get(step, "输出最终版 PO LIST 对接飞书")
+        turn.suggested = [follow, "输出最终版 PO LIST 对接飞书"]
+
+
+def handle_cancel_po(turn, ent: dict, text: str, no_batch_fn) -> None:
+    """Reverse flow (Manual §12.2): 5-step PO cancellation."""
+    bid = ent.get("batch_id") or (ent.get("missing_batches") or [None])[0]
+    po = ent.get("po")
+    if not bid and not po:
+        no_batch_fn(turn, "取消 PO 订单")
+        return
+    res = turn.tool(
+        "po_list.cancel_order_flow",
+        "执行 PO 取消五步联动检查",
+        lambda db: pl.cancel_order_flow(db, turn.role, batch_id=bid, po=po, reason=text),
+    )
+    target_bid = res["batch_id"]
+    pos_txt = "、".join(res["cancelled_pos"])
+    if res["staged_only"]:
+        summary_txt = (
+            f"批次 #{target_bid}（PO {pos_txt}）当前处于**已锁单**状态：为防止误停产，O-Agent 已先登记「取消待审批预警」并提醒先通知工厂暂停排产准备；"
+            f"请**锁单审批人**确认邮件后直接说「确认取消批次 {target_bid}」完成正式取消与预测单冲回。"
+        )
+        badge_state = "已锁单·待审批人确认取消"
+    else:
+        repack_txt = "同批次内仍有其他未取消 PO，批次已自动切回「规划中」以便**重新算柜拼柜**；" if res["needs_repack"] else "整批状态已更新为「❌ 已取消」；"
+        summary_txt = (
+            f"已完成 PO {pos_txt}（批次 #{target_bid}）的取消五步联动处置：{repack_txt}"
+            f"自动冲回释放预测单/要货单核销额度 {res['released_allocations']} 台，最终版 PO LIST 状态已同步更新，请同步确认工厂已暂停该单生产。"
+        )
+        badge_state = "部分取消·需重算柜" if res["needs_repack"] else "❌ 已取消闭环"
+
+    checklist_rows = [
+        {"step": "1. 核认取消邮件通知", "result": res["reason"]},
+        {"step": "2. 工厂要货单暂停通知", "result": "待锁单审批人最终确认" if res["staged_only"] else "已标记暂停下厂"},
+        {"step": "3. 拼柜方案影响评估", "result": "同柜含其他PO，需重新算柜" if res["needs_repack"] else "整批取消，无需重拼"},
+        {"step": "4. 预测单核销冲回", "result": f"已自动释放 {res['released_allocations']} 台核销额度"},
+        {"step": "5. 最终版 PO LIST 状态", "result": "待审批确认" if res["staged_only"] else "已更新为 ❌ 已取消"},
+    ]
+    tbl = C.table([("step", "手册取消五步检查项"), ("result", "联动处置结果")], checklist_rows)
+    turn.cards.append(
+        C.card(
+            "receipt",
+            f"PO 取消联动处置 · 批次 #{target_bid}",
+            summary_txt,
+            badges=["反向流程 · PO取消", f"批次 {target_bid}", badge_state],
+            metrics=[
+                M("涉及批次", target_bid),
+                M("取消 PO 数", len(res["cancelled_pos"]), "个"),
+                M("释放核销额度", res["released_allocations"], "台"),
+                M("是否需重算柜", "需重算柜" if res["needs_repack"] else "否", tone="warning" if res["needs_repack"] else "normal"),
+            ],
+            table_data=tbl,
+            actions=[],
+        )
+    )
+    turn.feishu_event = res.get("feishu_event")
+    turn.ctx["batch_id"] = target_bid
+    turn.assistant = summary_txt
+    turn.tag = C.TAG_A2
+    if res["needs_repack"] and not res["staged_only"]:
+        turn.suggested = [f"帮我算一下 {target_bid} 的柜子", "输出最终版 PO LIST 对接飞书"]
+    else:
+        turn.suggested = ["输出最终版 PO LIST 对接飞书", "看看今日 7 类超期预警"]
+
+
+def handle_otif_delay(turn, ent: dict, text: str, no_batch_fn) -> None:
+    """Reverse flow (Manual §12.4 & §12.5): OTIF-first 5-step delay check, shortage report, or vessel check."""
+    bid = ent.get("batch_id") or (ent.get("missing_batches") or [None])[0]
+    if not bid and ent.get("po"):
+        for b in turn.visible_batches():
+            d = turn.safe("batch_lock.batches", "按PO查批次", lambda db, i=b["batch_id"]: batch_lock.batches(db, turn.role, i), default=None)
+            if d and any(str(x["po"]) == ent["po"] for x in d.get("lines") or []):
+                bid = int(b["batch_id"])
+                break
+    if not bid:
+        no_batch_fn(turn, "交期风险与 OTIF 保期诊断")
+        return
+
+    low = text.lower()
+    if turn.role in FACT or any(w in low for w in ("缺料", "物料延期")):
+        mode = "shortage"
+    elif turn.role in DOC and any(w in low for w in ("船期", "替代", "保期")):
+        mode = "vessel_check"
+    else:
+        mode = "diagnose"
+
+    delay_days = ent.get("delay_days") or 5
+    inv = ent.get("inventory") or None
+    res = turn.tool(
+        "po_list.otif_delay_workflow",
+        "执行手册 OTIF 保交期五步协同",
+        lambda db: pl.otif_delay_workflow(
+            db,
+            turn.role,
+            bid,
+            mode=mode,
+            delay_days=delay_days,
+            inventory=inv,
+            note=text,
+        ),
+    )
+    tbl = C.table(
+        [("step", "OTIF 保交期五步法（手册 §12.4）"), ("owner", "责任角色"), ("status", "当前状态"), ("detail", "执行要点")],
+        res["otif_steps"],
+    )
+    if mode == "shortage":
+        summary_txt = (
+            f"已记录批次 #{bid} 的**物料缺料/交期预警**并推送协同提醒（验货 Close Date：{res['close_date']}）。"
+            "按手册「一切为了 OTIF 达标，延期是最后选择」原则，已同步通知业务运营与单证先查替代保期船期或按现有库存分批拆柜出运。"
+        )
+    elif mode == "vessel_check":
+        summary_txt = f"已登记单证对批次 #{bid} 的**替代保期船期核查结论**，业务运营可据此决定保期发运、分批拆柜或走最后一步 D7 延期。"
+    else:
+        summary_txt = (
+            f"批次 #{bid} 交期诊断（**核心原则：一切为了 OTIF 达标，D7 延期是最后选择**，Close Date 红线：{res['close_date']}）："
+            "请按下方五步依次确认①工厂货好是否早于船期7天 → ②单证查是否有 on-time 其他船期 → ③能否协调赶货或分批拆柜 → 实在赶不上再出 D7 报锁单审批人并在系统提 Revision Log 等买手系统终审。"
+        )
+
+    turn.cards.append(
+        C.card(
+            "table",
+            f"OTIF 保交期五步处置 · 批次 #{bid}",
+            summary_txt,
+            badges=["一切为了OTIF", f"批次 {bid}", f"Close Date {res['close_date']}"],
+            metrics=[
+                M("批次", bid),
+                M("原Ship Date", res["ship_date"]),
+                M("Close Date(+7天)", res["close_date"], tone="warning"),
+                M("单证查船期", "已核查" if res["vessel_checked"] else "待核查", tone="success" if res["vessel_checked"] else "warning"),
+            ],
+            table_data=tbl,
+            actions=[],
+        )
+    )
+    turn.feishu_event = res.get("feishu_event")
+    turn.drawer = C.detail_drawer(f"批次 #{bid} OTIF 五步处置", tbl)
+    turn.ctx["batch_id"] = bid
+    turn.assistant = summary_txt
+    turn.tag = C.TAG_A2
+    if turn.role in FACT:
+        turn.suggested = [f"看看 {bid} 批次走到哪个节点了", f"回填 {bid} 实装数量"]
+    elif turn.role in DOC:
+        turn.suggested = [f"{bid} 已查有替代保期船期可按时出运", "输出最终版 PO LIST 对接飞书"]
+    else:
+        turn.suggested = [f"新品延期 {delay_days} 天拆柜重算", f"生成 {bid} 的 D7 修订表", "输出最终版 PO LIST 对接飞书"]

@@ -208,13 +208,51 @@ def download(content, kind, fmt="xlsx"):
 def export(
     db: DB,
     actor: Role,
-    kind: Literal["return", "customs", "d7"],
+    kind: Literal["return", "customs", "d7", "po_list"],
     batch_id: int | None = None,
     fmt: Literal["xlsx", "csv"] = "xlsx",
 ):
-    if kind != "customs" and not batch_id or kind == "d7" and fmt != "xlsx":
+    if (
+        kind not in ("customs", "po_list")
+        and not batch_id
+        or kind == "d7"
+        and fmt != "xlsx"
+    ):
         raise HTTPException(422, "请检查批次与格式")
-    return download(exp.report(db, actor, kind, batch_id, fmt), kind, fmt)
+    fname = "FINAL_PO_LIST" if kind == "po_list" else kind
+    return download(exp.report(db, actor, kind, batch_id, fmt), fname, fmt)
+
+
+@router.get("/feishu/po-list")
+def feishu_po_list(
+    db: DB,
+    actor: Role,
+    batch_id: int | None = None,
+    market: str | None = None,
+    factory: str | None = None,
+):
+    from . import po_list as pl
+
+    return pl.build_final_po_list(db, actor, batch_id=batch_id, market=market, factory=factory)
+
+
+@router.post("/feishu/sync-po-list")
+def feishu_sync_po_list(
+    db: DB,
+    actor: Role,
+    batch_id: int | None = None,
+    market: str | None = None,
+):
+    from . import po_list as pl
+
+    return pl.sync_po_list_feishu(db, actor, batch_id=batch_id, market=market)
+
+
+@router.get("/sla-warnings")
+def sla_warnings(db: DB, actor: Role):
+    from . import po_list as pl
+
+    return pl.manual_sla_warnings(db, actor)
 
 
 @router.post("/batches/{batch_id}/d7")

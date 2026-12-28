@@ -2,7 +2,6 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Box,
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -20,7 +19,6 @@ import {
   TrendingUp,
   type LucideIcon,
 } from 'lucide-react';
-import { ROLE_MAP } from '../types';
 import type { Action, DecisionCard, Obj, Role } from '../types';
 
 type CardTheme = {
@@ -194,40 +192,25 @@ export const DecisionCardView: React.FC<DecisionCardViewProps> = ({
   currentRole,
   busyActionId,
   onExecuteAction,
-  onSwitchRoleHint,
 }) => {
   const options = Array.isArray(card.options) ? card.options : [];
   const badges = Array.isArray(card.badges) ? card.badges : [];
   const metrics = Array.isArray(card.metrics) ? card.metrics : [];
   const actions = Array.isArray(card.actions) ? card.actions : [];
 
-  const defaultOptionId = useMemo(() => {
-    const rec = options.find((o) => o.recommended);
-    return rec?.id ?? options[0]?.id ?? '';
-  }, [options]);
-
-  const [selectedOptionId, setSelectedOptionId] = useState<string>(defaultOptionId);
-  const [userPickedOption, setUserPickedOption] = useState(false);
   const [tableExpanded, setTableExpanded] = useState(false);
 
-  const activeOptionId =
-    selectedOptionId && options.some((o) => o.id === selectedOptionId)
-      ? selectedOptionId
-      : defaultOptionId;
-
-  // Detect whether backend emitted distinct buttons per option_id
-  const distinctActionOptionIds = useMemo(() => {
-    const set = new Set<string>();
-    for (const act of actions) {
-      const oid = act.payload?.option_id;
-      if (typeof oid === 'string' && oid) {
-        set.add(oid);
-      }
-    }
-    return set;
-  }, [actions]);
-
-  const hasPerOptionButtons = distinctActionOptionIds.size > 1;
+  // Pure conversational mode: only surface generated file attachment downloads
+  // authorized for the active role (e.g., Final PO LIST .xlsx/.csv, D7, Factory Return).
+  const downloadActions = useMemo(
+    () =>
+      actions.filter(
+        (act) =>
+          isDownloadAction(act) &&
+          (!act.requires_role || act.requires_role === currentRole),
+      ),
+    [actions, currentRole],
+  );
 
   const is423 =
     badges.some((b) => b.includes('423') || b.includes('锁版拦截')) ||
@@ -250,33 +233,11 @@ export const DecisionCardView: React.FC<DecisionCardViewProps> = ({
   const visibleRows =
     tableExpanded || tableRows.length <= 8 ? tableRows : tableRows.slice(0, 8);
 
-  const handleActionClick = (action: Action) => {
+  const handleDownloadClick = (action: Action) => {
     const basePayload: Obj =
       action.payload && typeof action.payload === 'object'
         ? { ...action.payload }
         : {};
-
-    // Only link selectedOptionId if user explicitly chose an option and backend didn't emit separate buttons per option
-    if (
-      options.length > 0 &&
-      activeOptionId &&
-      !hasPerOptionButtons &&
-      userPickedOption &&
-      ('option_id' in basePayload ||
-        action.endpoint_action === 'lock' ||
-        action.endpoint_action === 'decide' ||
-        action.endpoint_action === 'solve')
-    ) {
-      basePayload.option_id = activeOptionId;
-      // If decide action uses zero-based `choice`, keep it aligned with selected option index
-      if (action.endpoint_action === 'decide' && 'choice' in basePayload) {
-        const idx = options.findIndex((o) => o.id === activeOptionId);
-        if (idx >= 0) {
-          basePayload.choice = idx;
-        }
-      }
-    }
-
     onExecuteAction(action, basePayload);
   };
 
@@ -285,8 +246,6 @@ export const DecisionCardView: React.FC<DecisionCardViewProps> = ({
       className={`decision-card ${is423 ? 'is-423' : ''}`}
       style={{ '--card-accent': theme.accent } as React.CSSProperties}
     >
-      <div className="decision-card-bar" />
-
       <div className="decision-card-head">
         <div className="decision-card-title-row">
           <span
@@ -335,52 +294,48 @@ export const DecisionCardView: React.FC<DecisionCardViewProps> = ({
       )}
 
       {options.length > 0 && (
-        <div
-          className={`decision-options cols-${Math.min(options.length, 3)}`}
-        >
-          {options.map((opt) => {
-            const isSelected = activeOptionId === opt.id;
-            const optMetrics = Array.isArray(opt.metrics) ? opt.metrics : [];
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                className={`option-card ${isSelected ? 'is-selected' : ''} ${
-                  opt.recommended ? 'is-recommended' : ''
-                }`}
-                onClick={() => {
-                  setSelectedOptionId(opt.id);
-                  setUserPickedOption(true);
-                }}
-              >
-                <div className="option-head">
-                  <span className="option-radio">
-                    {isSelected && <Check size={11} strokeWidth={3} />}
-                  </span>
-                  <span className="option-label">{opt.label}</span>
-                  {opt.recommended && (
-                    <span className="option-rec-tag">
-                      <Sparkles size={10} /> AI 推荐
-                    </span>
+        <div className="decision-options-wrap">
+          <div
+            className={`decision-options cols-${Math.min(options.length, 3)}`}
+          >
+            {options.map((opt) => {
+              const optMetrics = Array.isArray(opt.metrics) ? opt.metrics : [];
+              return (
+                <div
+                  key={opt.id}
+                  className={`option-card is-readonly ${
+                    opt.recommended ? 'is-recommended' : ''
+                  }`}
+                >
+                  <div className="option-head">
+                    <span className="option-label">{opt.label}</span>
+                    {opt.recommended && (
+                      <span className="option-rec-tag">
+                        <Sparkles size={10} /> 推荐方案
+                      </span>
+                    )}
+                  </div>
+                  {opt.summary && <div className="option-summary">{opt.summary}</div>}
+                  {optMetrics.length > 0 && (
+                    <div className="option-metrics">
+                      {optMetrics.map((om, idx) => (
+                        <div key={`${om.label}-${idx}`} className="option-metric-row">
+                          <span className="option-metric-label">{om.label}</span>
+                          <span className={`option-metric-val tone-${om.tone ?? 'normal'}`}>
+                            {om.value}
+                            {om.unit ? ` ${om.unit}` : ''}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
                   )}
                 </div>
-                {opt.summary && <div className="option-summary">{opt.summary}</div>}
-                {optMetrics.length > 0 && (
-                  <div className="option-metrics">
-                    {optMetrics.map((om, idx) => (
-                      <div key={`${om.label}-${idx}`} className="option-metric-row">
-                        <span className="option-metric-label">{om.label}</span>
-                        <span className={`option-metric-val tone-${om.tone ?? 'normal'}`}>
-                          {om.value}
-                          {om.unit ? ` ${om.unit}` : ''}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </button>
-            );
-          })}
+              );
+            })}
+          </div>
+          <div className="option-chat-tip">
+            无需点按钮，直接在下方对话框告诉 O-Agent 你想推进的方案（或点下方快捷回复）即可。
+          </div>
         </div>
       )}
 
@@ -424,11 +379,11 @@ export const DecisionCardView: React.FC<DecisionCardViewProps> = ({
             >
               {tableExpanded ? (
                 <>
-                  收起表格 <ChevronUp size={13} />
+                  收起明细（共 {tableRows.length} 行） <ChevronUp size={13} />
                 </>
               ) : (
                 <>
-                  展开全部（共 {tableRows.length} 行） <ChevronDown size={13} />
+                  展开完整表格（共 {tableRows.length} 行） <ChevronDown size={13} />
                 </>
               )}
             </button>
@@ -436,62 +391,26 @@ export const DecisionCardView: React.FC<DecisionCardViewProps> = ({
         </div>
       )}
 
-      {actions.length > 0 && (
-        <div className="decision-actions">
-          {actions.map((action) => {
-            const roleBlocked = Boolean(
-              action.requires_role && action.requires_role !== currentRole,
-            );
-            const reqMeta = action.requires_role
-              ? ROLE_MAP[action.requires_role]
-              : undefined;
+      {downloadActions.length > 0 && (
+        <div className="attachment-downloads">
+          <span className="attachment-downloads-label">生成表单附件：</span>
+          {downloadActions.map((action) => {
             const isBusy = busyActionId === action.action_id;
-            const disabled = roleBlocked || Boolean(busyActionId);
-            const isLinkedOption =
-              hasPerOptionButtons &&
-              typeof action.payload?.option_id === 'string' &&
-              action.payload.option_id === activeOptionId;
-            const showDownload = isDownloadAction(action);
-
             return (
-              <div key={action.action_id} className="action-btn-wrap">
-                <button
-                  type="button"
-                  disabled={disabled}
-                  title={
-                    roleBlocked && reqMeta
-                      ? `需 ${reqMeta.shortLabel} 权限，可在左侧切换角色体验`
-                      : action.label
-                  }
-                  className={`action-btn style-${action.style ?? 'secondary'} ${
-                    roleBlocked ? 'is-role-locked' : ''
-                  } ${isLinkedOption ? 'is-option-linked' : ''}`}
-                  onClick={() => handleActionClick(action)}
-                >
-                  {isBusy ? (
-                    <Loader2 size={14} className="spin" />
-                  ) : roleBlocked ? (
-                    <Lock size={13} />
-                  ) : showDownload ? (
-                    <Download size={14} />
-                  ) : null}
-                  <span>{action.label}</span>
-                </button>
-                {roleBlocked && reqMeta && (
-                  <span className="role-lock-hint">
-                    需 <strong>{reqMeta.name}</strong> 权限
-                    {onSwitchRoleHint && action.requires_role && (
-                      <button
-                        type="button"
-                        className="role-switch-inline"
-                        onClick={() => onSwitchRoleHint(action.requires_role!)}
-                      >
-                        切换角色
-                      </button>
-                    )}
-                  </span>
+              <button
+                key={action.action_id}
+                type="button"
+                disabled={Boolean(busyActionId)}
+                className="attachment-file-pill"
+                onClick={() => handleDownloadClick(action)}
+              >
+                {isBusy ? (
+                  <Loader2 size={14} className="spin" />
+                ) : (
+                  <Download size={14} />
                 )}
-              </div>
+                <span>{action.label}</span>
+              </button>
             );
           })}
         </div>
