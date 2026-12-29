@@ -1059,8 +1059,27 @@ def _revisions_reply(turn: Turn, res: dict, simulated: bool = True) -> None:
 
 def _h_exceptions(turn: Turn, ent: dict) -> None:
     role = turn.role
+    raw_txt = str(ent.get("_text") or "")
+    if ent.get("clear_date_scope"):
+        turn.ctx.pop("active_date_scope", None)
+    elif ent.get("date_scope") or ent.get("po") or ent.get("sku"):
+        OA.handle_scoped_exceptions(turn, ent, raw_txt)
+        return
+    elif turn.ctx.get("active_date_scope") and not any(
+        w in raw_txt for w in ("全部", "全局", "所有", "全表", "最近订单")
+    ):
+        OA.handle_scoped_exceptions(turn, {**ent, "date_scope": turn.ctx["active_date_scope"]}, raw_txt)
+        return
+
     snap_id = _int_or_none(turn.ctx.get("last_snapshot_id"))
-    rows = turn.tool("ingestion.exceptions", "订单异常扫描", lambda db: ingestion.exceptions(db, role, snap_id or 2))
+    rows = turn.tool("ingestion.exceptions", "订单异常扫描", lambda db: ingestion.exceptions(db, role, snap_id))
+    date_meta = turn.safe(
+        "po_list.analyze_snapshot_date_scope",
+        "下单日分布统计",
+        lambda db: OA.pl.analyze_snapshot_date_scope(db, role, snapshot_id=snap_id),
+        default=None,
+    )
+    ld = (date_meta or {}).get("latest_date_summary")
     sev = Counter(r["severity"] for r in rows)
     rule = Counter(r["rule"] for r in rows)
     sev_rank = {"BLOCK": 0, "WARN": 1, "INFO": 2}
@@ -1091,11 +1110,18 @@ def _h_exceptions(turn: Turn, ent: dict) -> None:
         ],
     )
     dim_sku = next((r["sku"] for r in ordered if r["rule"] in ("DIM_ANOMALY", "MASTER_MISSING")), "688933902")
+    latest_tip = (
+        f"\n💡 **按最新下单日过滤提示**：沃尔玛原表为历史累计全表；本表最新 PO Create 日期为 **{ld['po_create_date']}**（{ld['po_count']} 个 PO / {ld['line_count']} 行 / 异常 **{ld['open_exceptions']}** 条），若只想校验最新单，请直接说「只分析 {ld['po_create_date']} 的 PO 异常」。"
+        if ld
+        else ""
+    )
     summary = (
-        f"当前客户快照共扫描出 {len(rows)} 条待处理异常：BLOCK {sev.get('BLOCK', 0)} 条、WARN {sev.get('WARN', 0)} 条、INFO {sev.get('INFO', 0)} 条；"
+        f"当前客户全表快照共扫描出 {len(rows)} 条待处理异常：BLOCK {sev.get('BLOCK', 0)} 条、WARN {sev.get('WARN', 0)} 条、INFO {sev.get('INFO', 0)} 条；"
         f"其中静默跳船期（SHIP_DATE_JUMP）{rule.get('SHIP_DATE_JUMP', 0)} 条、数量静默变化（QTY_SILENT_CHANGE）{rule.get('QTY_SILENT_CHANGE', 0)} 条。\n"
         "按《手册》规定，**异常单不会卡住其他正常批次**！你可以直接按下方快捷话术分 3 类一键处理：① 生成买手报错邮件并并行放行算柜；② 一句话修正录错的箱规体积；③ 拉取 Revision Log 比对跳船期。"
+        + latest_tip
     )
+    eff_snap = (date_meta or {}).get("snapshot_id") or snap_id
     card = C.card(
         "table",
         "订单异常与静默跳船期扫描",
@@ -1111,7 +1137,7 @@ def _h_exceptions(turn: Turn, ent: dict) -> None:
         ],
         table_data=tbl,
         actions=[
-            OA.exception_download_action(role, snap_id or 2),
+            OA.exception_download_action(role, eff_snap),
             A("mail-exc", "拉取邮箱最新 Revision Log", "secondary", "mail", {}, allowed=C.ALLOW_MAIL, role=role, canonical=OPS),
         ],
     )
@@ -1119,7 +1145,9 @@ def _h_exceptions(turn: Turn, ent: dict) -> None:
     turn.drawer = C.detail_drawer("异常明细（前 20 条）", tbl)
     turn.assistant = summary
     turn.tag = C.TAG_A2
-    turn.suggested = [
+    turn.suggested = (
+        [f"只分析 {ld['po_create_date']} 的 PO 异常"] if ld else []
+    ) + [
         "生成买手异常报错邮件并并行放行算柜",
         f"修正 {dim_sku} 箱规 160x27x87",
         "拉一下邮箱最新的 Revision Log",
@@ -1173,7 +1201,7 @@ def _detect_kind(content: bytes, filename: str, batch_id=None) -> str:
     return "line_level"
 
 
-def _ingest_423_reply(turn: Turn, detail: dict, att: dict | None = None) -> None:
+def _ingest_423_reply(turn: Turn, detail: dict, att: dict | None = None, note_text: str = "") -> None:
     role = turn.role
     locked = [int(x) for x in (detail.get("locked") or [])]
     diff = detail.get("diff") or []
@@ -1267,21 +1295,36 @@ def _ingest_423_reply(turn: Turn, detail: dict, att: dict | None = None) -> None
                 actions=[],
             )
         )
-    exc = detail.get("exceptions") or []
-    if exc:
-        turn.cards.append(
-            C.card(
-                "table",
-                f"新快照异常扫描（{len(exc)} 条，展示前 10 条）",
-                "新 Line Level 快照自身携带的异常提示；已被 Revision Log 确认或仅是 B 级滞后的静默告警不再重复提示。",
-                badges=["新快照异常"],
-                table_data=C.table(
-                    [("po", "PO"), ("sku", "SKU"), ("rule", "规则"), ("severity", "级别"), ("message", "说明"), ("suggestion", "建议")],
-                    [{"po": e["po"], "sku": e["sku"], "rule": e["rule"], "severity": e["severity"], "message": e["message"], "suggestion": e["suggestion"]} for e in exc[:10]],
-                ),
-                actions=[],
-            )
+    snap_423 = _int_or_none(detail.get("snapshot_id"))
+    upload_d_scope = NL.extract_date_scope(note_text)
+    if upload_d_scope:
+        turn.ctx["active_date_scope"] = upload_d_scope
+        d_info = turn.safe(
+            "po_list.analyze_snapshot_date_scope",
+            "按指定下单日期专项校验",
+            lambda db: OA.pl.analyze_snapshot_date_scope(db, turn.role, snapshot_id=snap_423, date_scope=upload_d_scope),
+            default=None,
         )
+        if d_info:
+            sc_card, sc_sum, _sc_tbl, sc_sugg = OA.build_scoped_exception_card(turn.role, snap_423, d_info)
+            turn.cards.append(sc_card)
+            summary = sc_sum + "\n\n（背景存档说明：" + summary + "）"
+    else:
+        exc = detail.get("exceptions") or []
+        if exc:
+            turn.cards.append(
+                C.card(
+                    "table",
+                    f"新快照异常扫描（{len(exc)} 条，展示前 10 条）",
+                    "新 Line Level 快照自身携带的异常提示；已被 Revision Log 确认或仅是 B 级滞后的静默告警不再重复提示。",
+                    badges=["新快照异常"],
+                    table_data=C.table(
+                        [("po", "PO"), ("sku", "SKU"), ("rule", "规则"), ("severity", "级别"), ("message", "说明"), ("suggestion", "建议")],
+                        [{"po": e["po"], "sku": e["sku"], "rule": e["rule"], "severity": e["severity"], "message": e["message"], "suggestion": e["suggestion"]} for e in exc[:10]],
+                    ),
+                    actions=[],
+                )
+            )
 
     turn.drawer = C.detail_drawer("锁版拦截差异明细", diff_tbl)
     turn.assistant = summary
@@ -1297,43 +1340,89 @@ def _ingest_423_reply(turn: Turn, detail: dict, att: dict | None = None) -> None
         ]
 
 
-def _line_level_reply(turn: Turn, res: dict, att: dict | None = None) -> None:
+def _line_level_reply(turn: Turn, res: dict, att: dict | None = None, note_text: str = "") -> None:
     diff = res.get("diff") or []
     counts = res.get("counts") or {}
     order = {"A": 0, "B": 1, "C": 2}
     ordered = sorted(diff, key=lambda d: (order.get(d.get("confidence"), 9), d.get("po") or "", d.get("sku") or ""))
     tbl = _diff_table(ordered, limit=30)
-    summary = (
-        f"新 Line Level 快照 #{res.get('snapshot_id')} 已入库（{res.get('lines')} 行 / {res.get('pos')} 个 PO），与基线快照完成双源比对："
+    snap_new = _int_or_none(res.get("snapshot_id"))
+    upload_d_scope = NL.extract_date_scope(note_text)
+    d_info = turn.safe(
+        "po_list.analyze_snapshot_date_scope",
+        "下单日分层与专项异常校验",
+        lambda db: OA.pl.analyze_snapshot_date_scope(
+            db, turn.role, snapshot_id=snap_new, date_scope=upload_d_scope
+        ),
+        default=None,
+    )
+    ld = (d_info or {}).get("latest_date_summary")
+
+    base_summary = (
+        f"新 Line Level 快照 #{res.get('snapshot_id')} 已入库（全表累计 {res.get('lines')} 行 / {res.get('pos')} 个 PO），与基线快照完成双源比对："
         f"共 {len(diff)} 条差异，其中 A 级（Revision Log 已确认）{counts.get('A', 0)} 条、B 级（Line Level 领先待同步）{counts.get('B', 0)} 条、"
         f"C 级（两源冲突/未报备，需人工仲裁）{counts.get('C', 0)} 条；无锁版冲突，已锁版批次的生产数量未受影响。"
     )
+    if ld and not upload_d_scope:
+        base_summary += (
+            f"\n📌 **最新下单日自动识别（PO Create = {ld['po_create_date']}）**：新单 **{ld['po_count']} 个 PO / {ld['line_count']} 行 / {ld['qty']} 台**，"
+            f"待处理异常 **{ld['open_exceptions']} 条**"
+            + ("（新单全部校验通过 ✅）！" if ld["open_exceptions"] == 0 else "。")
+            + f"若无需看历史旧单，直接说「只分析 {ld['po_create_date']} 的 PO 异常」即可只聚焦该日新单。"
+        )
+
+    metrics = [
+        M("快照行数", res.get("lines"), "行"),
+        M("PO 数", res.get("pos"), "个"),
+        M("A 级确认", counts.get("A", 0), "条", "success"),
+        M("B 级待同步", counts.get("B", 0), "条", "warning"),
+        M("C 级冲突", counts.get("C", 0), "条", "danger" if counts.get("C") else "normal"),
+        M("锁版冲突", 0, "条", "success"),
+    ]
+    badges = ["Line Level 上传", "双源比对", f"快照 #{res.get('snapshot_id')}", f"C 级 {counts.get('C', 0)}"]
+    if ld:
+        badges.append(f"最新日 {ld['po_create_date']} 异常 {ld['open_exceptions']} 条")
+
     card = C.card(
         "diff",
         f"Line Level 新快照 #{res.get('snapshot_id')} · 双源比对完成",
-        summary,
-        badges=["Line Level 上传", "双源比对", f"快照 #{res.get('snapshot_id')}", f"C 级 {counts.get('C', 0)}"],
-        metrics=[
-            M("快照行数", res.get("lines"), "行"),
-            M("PO 数", res.get("pos"), "个"),
-            M("A 级确认", counts.get("A", 0), "条", "success"),
-            M("B 级待同步", counts.get("B", 0), "条", "warning"),
-            M("C 级冲突", counts.get("C", 0), "条", "danger" if counts.get("C") else "normal"),
-            M("锁版冲突", 0, "条", "success"),
-        ],
+        base_summary,
+        badges=badges,
+        metrics=metrics,
         table_data=tbl,
         actions=[A("mail-ll", "拉取邮箱最新 Revision Log", "secondary", "mail", {}, allowed=C.ALLOW_MAIL, role=turn.role, canonical=OPS)],
     )
     turn.cards.append(card)
+    turn.ctx["last_snapshot_id"] = res.get("snapshot_id")
+
+    if upload_d_scope and d_info:
+        turn.ctx["active_date_scope"] = upload_d_scope
+        sc_card, sc_sum, sc_tbl, sc_sugg = OA.build_scoped_exception_card(turn.role, snap_new, d_info)
+        turn.cards.append(sc_card)
+        turn.drawer = C.detail_drawer(f"{d_info['scope_label']} 明细", sc_tbl)
+        turn.assistant = sc_sum + f"\n\n（注：为保证跨周对比完整性，全表 {res.get('lines')} 行底账已同步归档至快照 #{res.get('snapshot_id')}，上方校验仅展示你指定的 {d_info['scope_label']}。）"
+        turn.tag = C.TAG_A2
+        turn.suggested = sc_sugg
+        return
+
+    turn.ctx.pop("active_date_scope", None)
     exc = res.get("exceptions") or []
-    snap_new = _int_or_none(res.get("snapshot_id"))
     if exc:
+        exc_sub = (
+            f"注意：沃尔玛 Line Level 为全历史累计导出表（全表共 {len(exc)} 条历史累计提示"
+            + (
+                f"，其中**最新下单日 {ld['po_create_date']} 的 {ld['po_count']} 个新 PO 为 {ld['open_exceptions']} 条异常**"
+                if ld
+                else ""
+            )
+            + "）。若只需核对某天新下的 PO，直接说「只分析 12月23日 的 PO 异常」即可过滤掉全部历史旧单！"
+        )
         turn.cards.append(
             C.card(
                 "table",
-                f"新快照异常扫描（{len(exc)} 条，展示前 10 条）",
-                "按《手册》规定，异常单不会阻断其他正常批次排柜；可下载下方《异常分流与买手报错单》或直接点下方快捷回复一键生成买手报错邮件、修正录错箱规。",
-                badges=["新快照异常", "异常不卡正常批次"],
+                f"全表历史累计异常扫描（共 {len(exc)} 条，展示前 10 条）",
+                exc_sub,
+                badges=["全表累计扫描", "可按PO Create日期过滤", "异常不卡正常批次"],
                 table_data=C.table(
                     [("po", "PO"), ("sku", "SKU"), ("rule", "规则"), ("severity", "级别"), ("message", "说明"), ("suggestion", "建议")],
                     [{"po": e["po"], "sku": e["sku"], "rule": e["rule"], "severity": e["severity"], "message": e["message"], "suggestion": e["suggestion"]} for e in exc[:10]],
@@ -1342,19 +1431,20 @@ def _line_level_reply(turn: Turn, res: dict, att: dict | None = None) -> None:
             )
         )
     turn.drawer = C.detail_drawer("Line Level 差异明细", tbl)
-    turn.assistant = summary
+    turn.assistant = base_summary
     turn.tag = C.TAG_A2
-    turn.ctx["last_snapshot_id"] = res.get("snapshot_id")
-    turn.suggested = [
+    turn.suggested = (
+        [f"只分析 {ld['po_create_date']} 的 PO 异常"] if ld else []
+    ) + [
         "怎么处理这些异常",
         "生成买手异常报错邮件并并行放行算柜",
-        "拉一下邮箱最新的 Revision Log",
         "看看所有批次",
     ]
 
 
 def run_attachment(turn: Turn, att: dict, text: str) -> None:
     role = turn.role
+    turn.message = text or ""
     content: bytes = att.get("content") or b""
     filename = att.get("filename") or "upload.xlsx"
     attachment_id = att["attachment_id"]
@@ -1435,7 +1525,7 @@ def run_attachment(turn: Turn, att: dict, text: str) -> None:
         if e.status_code == 423 and isinstance(e.detail, dict):
             detail = e.detail
             store.set_attachment_summary(attachment_id, role, kind=detail.get("kind", "line_level"), status="blocked_423", summary={"snapshot_id": detail.get("snapshot_id"), "locked": detail.get("locked"), "counts": detail.get("counts")})
-            _ingest_423_reply(turn, detail, att)
+            _ingest_423_reply(turn, detail, att, note_text=text or "")
             return
         # Fall back: maybe it is a PO List uploaded without a batch hint.
         if e.status_code == 422 and batch_id is not None and _detect_kind(content, filename, None) == "po_list":
@@ -1454,7 +1544,7 @@ def run_attachment(turn: Turn, att: dict, text: str) -> None:
         _revisions_reply(turn, res, simulated=False)
         return
     store.set_attachment_summary(attachment_id, role, kind="line_level", status="processed", summary={"snapshot_id": res.get("snapshot_id"), "counts": res.get("counts")})
-    _line_level_reply(turn, res, att)
+    _line_level_reply(turn, res, att, note_text=text or "")
 
 
 # ---------------------------------------------------------------------------
@@ -3376,6 +3466,7 @@ _PERSIST_KEYS = (
     "last_risk_id",
     "last_snapshot_id",
     "pending_po_list_att",
+    "active_date_scope",
 )
 
 

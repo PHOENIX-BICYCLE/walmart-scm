@@ -131,6 +131,7 @@ export const App: React.FC = () => {
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
 
   const [inputText, setInputText] = useState('');
+  const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -377,8 +378,17 @@ export const App: React.FC = () => {
   };
 
   const handleSendMessage = async (textOverride?: string) => {
+    if (sending) return;
+    if (!textOverride && pendingFile) {
+      const f = pendingFile;
+      const note = inputText.trim();
+      setPendingFile(null);
+      setInputText('');
+      await handleUploadFile(f, note);
+      return;
+    }
     const text = (textOverride ?? inputText).trim();
-    if (!text || sending) return;
+    if (!text) return;
 
     const gen = roleGenRef.current;
     const nowIso = new Date().toISOString();
@@ -518,7 +528,22 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleUploadFile = async (file: File) => {
+  const stageFile = (file: File) => {
+    if (sending) return;
+    const lower = file.name.toLowerCase();
+    if (
+      !lower.endsWith('.xlsx') &&
+      !lower.endsWith('.xls') &&
+      !lower.endsWith('.csv')
+    ) {
+      pushToast('仅支持发送 Excel / CSV 表单（.xlsx / .xls / .csv）', 'error');
+      return;
+    }
+    setPendingFile(file);
+    window.setTimeout(() => textareaRef.current?.focus(), 20);
+  };
+
+  const handleUploadFile = async (file: File, noteOverride?: string) => {
     if (sending) return;
     const lower = file.name.toLowerCase();
     if (
@@ -532,8 +557,8 @@ export const App: React.FC = () => {
 
     const gen = roleGenRef.current;
     const nowIso = new Date().toISOString();
-    const note = inputText.trim();
-    if (note) {
+    const note = (noteOverride ?? inputText).trim();
+    if (noteOverride === undefined && note) {
       setInputText('');
     }
 
@@ -639,7 +664,7 @@ export const App: React.FC = () => {
     setIsDragging(false);
     const dropped = e.dataTransfer.files?.[0];
     if (dropped) {
-      void handleUploadFile(dropped);
+      stageFile(dropped);
     }
   };
 
@@ -1075,6 +1100,25 @@ export const App: React.FC = () => {
         {/* Pure Chat + File-Send Composer */}
         <div className="composer-wrap">
           <div className="composer-inner">
+            {pendingFile && (
+              <div className="pending-file-bar">
+                <div className="pending-file-info">
+                  <FileSpreadsheet size={16} />
+                  <span className="pending-file-name">{pendingFile.name}</span>
+                  <span className="pending-file-tip">
+                    （可直接按回车发送，或输入指令如「只分析12月23日的PO的异常」后一并发送）
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="pending-file-remove"
+                  onClick={() => setPendingFile(null)}
+                  disabled={sending}
+                >
+                  ✕ 移除
+                </button>
+              </div>
+            )}
             <div className="composer-box">
               <input
                 ref={fileInputRef}
@@ -1085,14 +1129,14 @@ export const App: React.FC = () => {
                 onChange={(e) => {
                   const file = e.target.files?.[0];
                   e.target.value = '';
-                  if (file) void handleUploadFile(file);
+                  if (file) stageFile(file);
                 }}
               />
               <button
                 type="button"
                 id="btn-attach-file"
                 className="composer-attach-btn"
-                title="发送 Excel / CSV 表单给 O-Agent（也支持直接把文件拖入聊天窗口）"
+                title="选择 Excel / CSV 表单（可选完直接发送，或补充筛选日期后一并发送）"
                 disabled={sending}
                 onClick={() => fileInputRef.current?.click()}
               >
@@ -1108,14 +1152,18 @@ export const App: React.FC = () => {
                 disabled={sending}
                 onChange={(e) => setInputText(e.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder={currentRoleMeta.placeholder}
+                placeholder={
+                  pendingFile
+                    ? '可直接按 Enter 立即发送该表单，或输入本次要求（如：只分析12月23日的PO的异常）后按 Enter…'
+                    : currentRoleMeta.placeholder
+                }
               />
 
               <button
                 type="button"
                 id="btn-send-message"
                 className="send-btn"
-                disabled={sending || !inputText.trim()}
+                disabled={sending || (!inputText.trim() && !pendingFile)}
                 onClick={() => void handleSendMessage()}
                 title="发送给 O-Agent (Enter)"
               >
@@ -1127,8 +1175,8 @@ export const App: React.FC = () => {
               </button>
             </div>
             <div className="composer-hint">
-              直接发 Excel / CSV 表单或输入大白话（Enter 发送 · Shift+Enter 换行） ·
-              当前岗位「{currentRoleMeta.name}」权限自动生效 · 已锁单批次受防误改保护
+              支持拖入表单后输入指定日期校验（如「只分析12月23日的PO异常」）或直接按回车发送 ·
+              当前岗位「{currentRoleMeta.name}」权限自动生效
             </div>
           </div>
         </div>

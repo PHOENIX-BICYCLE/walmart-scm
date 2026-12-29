@@ -59,9 +59,15 @@ def group(db, snapshot, initial=False):
         )
     known = {(x["po"], x["sku"]) for b in db.query(Batch) for x in b.lines}
     for key, lines in groups.items():
-        if db.query(Batch).filter_by(key=key).first() or any(
-            (x["po"], x["sku"]) in known for x in lines
-        ):
+        existing = db.query(Batch).filter_by(key=key).first()
+        if existing:
+            new_lines = [x for x in lines if (x["po"], x["sku"]) not in known]
+            if new_lines and existing.status == "DRAFT":
+                existing.lines = list(existing.lines) + new_lines
+                for nl in new_lines:
+                    known.add((nl["po"], nl["sku"]))
+            continue
+        if any((x["po"], x["sku"]) in known for x in lines):
             continue
         b = Batch(
             key=key,

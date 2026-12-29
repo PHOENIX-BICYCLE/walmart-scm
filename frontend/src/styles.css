@@ -1650,6 +1650,58 @@ button {
   border-color: var(--brand);
 }
 
+.pending-file-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  margin-bottom: 6px;
+  background: var(--brand-soft, #eff6ff);
+  border: 1px solid #bfdbfe;
+  border-radius: 10px;
+  font-size: 12.5px;
+  color: #1e40af;
+}
+
+.pending-file-info {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.pending-file-name {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pending-file-tip {
+  color: #3b82f6;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pending-file-remove {
+  border: none;
+  background: rgba(30, 64, 175, 0.08);
+  color: #1e40af;
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.pending-file-remove:hover:not(:disabled) {
+  background: rgba(30, 64, 175, 0.16);
+}
+
 .composer-box {
   background: var(--bg-surface);
   border: 1.5px solid var(--border-strong);

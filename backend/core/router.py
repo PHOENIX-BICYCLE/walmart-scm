@@ -220,6 +220,7 @@ def export(
     ],
     batch_id: int | None = None,
     fmt: Literal["xlsx", "csv"] = "xlsx",
+    date_scope: str | None = None,
 ):
     if (
         kind
@@ -243,7 +244,7 @@ def export(
         "change_orders": "ORDER_CHANGES_LINE_LEVEL_SAMPLE",
         "silent_diff_orders": "SILENT_DIFF_423_LINE_LEVEL_SAMPLE",
     }.get(kind, kind)
-    return download(exp.report(db, actor, kind, batch_id, fmt), fname, fmt)
+    return download(exp.report(db, actor, kind, batch_id, fmt, date_scope=date_scope), fname, fmt)
 
 
 @router.post("/admin/reset-test-data")
@@ -260,10 +261,11 @@ def feishu_po_list(
     batch_id: int | None = None,
     market: str | None = None,
     factory: str | None = None,
+    date_scope: str | None = None,
 ):
     from . import po_list as pl
 
-    return pl.build_final_po_list(db, actor, batch_id=batch_id, market=market, factory=factory)
+    return pl.build_final_po_list(db, actor, batch_id=batch_id, market=market, factory=factory, date_scope=date_scope)
 
 
 @router.post("/feishu/sync-po-list")

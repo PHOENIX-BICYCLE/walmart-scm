@@ -109,7 +109,7 @@ def d7(db, role, batch_id, changes=None):
         return final.read_bytes()
 
 
-def report(db, role, kind, batch_id=None, fmt="xlsx"):
+def report(db, role, kind, batch_id=None, fmt="xlsx", date_scope=None):
     if kind == "d7":
         return d7(db, role, batch_id)
     if kind == "return":
@@ -136,11 +136,11 @@ def report(db, role, kind, batch_id=None, fmt="xlsx"):
     elif kind == "po_list":
         from .po_list import export_po_list_bytes
 
-        return export_po_list_bytes(db, role, batch_id=batch_id, fmt=fmt)
+        return export_po_list_bytes(db, role, batch_id=batch_id, fmt=fmt, date_scope=date_scope)
     elif kind == "exceptions":
         from .po_list import export_exceptions_bytes
 
-        return export_exceptions_bytes(db, role, snapshot_id=batch_id, fmt=fmt)
+        return export_exceptions_bytes(db, role, snapshot_id=batch_id, fmt=fmt, date_scope=date_scope)
     elif kind == "sample_orders":
         from .po_list import export_clean_sample_line_level_bytes
 

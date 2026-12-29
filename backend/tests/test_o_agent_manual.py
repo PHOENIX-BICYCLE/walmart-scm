@@ -694,4 +694,38 @@ def test_real_phoenix_workbooks_7_roles_end_to_end(client):
     assert any("26SC0033Y" in r["erp_order_no"] for r in pol_260["rows"])
 
 
+def test_po_create_date_scoped_exception_and_upload_filtering(client):
+    """Verify PO Create Date filtering on cumulative Walmart Line Level uploads and chat exception queries."""
+    from backend.core.config import SOURCE_DIR
+
+    dec2 = SOURCE_DIR / "美国Line_Level_GM_DEC_2_2026_1796179082663.xlsx"
+    assert_reply_shape(chat(client, "ops_tang", "清空测试数据保留基础数据"), "ops_tang")
+
+    # 1. Upload cumulative Line Level with an explicit PO Create Date note -> scopes exception card strictly to that date
+    up_scoped = ok(
+        client.post(
+            "/api/agent/upload",
+            headers={"X-Role": "ops_tang"},
+            data={"message": "只分析最新日期的PO异常"},
+            files={"file": (dec2.name, dec2.read_bytes())},
+        )
+    )
+    assert_reply_shape(up_scoped, "ops_tang")
+    assert any("专项" in c["title"] for c in up_scoped["cards"])
+
+    # 2. Query a specific PO Create Date in natural Chinese ("只分析 11月23日 的 PO 异常") -> filters out other dates
+    r_date = chat(client, "ops_tang", "只分析11月23日的PO的异常")
+    assert_reply_shape(r_date, "ops_tang")
+    assert "2026-11-23" in r_date["cards"][0]["title"]
+
+    # 3. Scoped XLSX download works cleanly
+    dl_scoped = client.get(CORE + "export/exceptions?fmt=xlsx&date_scope=2026-11-23", headers={"X-Role": "ops_tang"})
+    assert dl_scoped.status_code == 200 and len(dl_scoped.content) > 1000
+
+    # 4. Switching back to "查看全部异常" restores full-snapshot view
+    r_all = chat(client, "ops_tang", "查看全部异常", r_date["session_id"])
+    assert_reply_shape(r_all, "ops_tang")
+    assert "订单异常与静默跳船期扫描" in r_all["cards"][0]["title"]
+
+
 

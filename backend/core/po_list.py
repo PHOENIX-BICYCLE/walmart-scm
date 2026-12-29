@@ -486,6 +486,7 @@ def build_final_po_list(
     batch_id: int | None = None,
     market: str | None = None,
     factory: str | None = None,
+    date_scope: dict | str | None = None,
 ) -> dict:
     """Assemble the single authoritative Final PO LIST for Feishu Kanban integration."""
     require(role, OPS, MINI, BOSS, *DOC)
@@ -498,6 +499,15 @@ def build_final_po_list(
     warnings_by_batch: dict[int, list[str]] = defaultdict(list)
     for w in manual_sla_warnings(db, role):
         warnings_by_batch[int(w["batch_id"])].append(f"{w['level']} {w['type']}")
+
+    scoped_pos: set[str] | None = None
+    scope_label: str | None = None
+    scope_param: str | None = None
+    if date_scope:
+        sid_latest = _latest_snapshot_id(db, None)
+        all_snap_lines = db.query(PoLine).filter_by(snapshot_id=sid_latest).all() if sid_latest else []
+        scope_label, scope_param, matched_lns = _resolve_snapshot_date_scope(all_snap_lines, date_scope)
+        scoped_pos = {str(x.po_nbr) for x in matched_lns}
 
     rows: list[dict] = []
     for b in db.query(Batch).order_by(Batch.id):
@@ -530,6 +540,8 @@ def build_final_po_list(
             lid = ln["line_id"]
             po_obj = db.get(PoLine, lid)
             po_nbr = str(ln["po"])
+            if scoped_pos is not None and po_nbr not in scoped_pos:
+                continue
             sku_code = str(ln["sku"])
             sku_master = sku_map.get(sku_code)
 
@@ -638,6 +650,8 @@ def build_final_po_list(
         "total_qty_orig": sum(int(r["qty_original"]) for r in rows),
         "total_qty_final": sum(int(r["qty_final"]) for r in rows),
         "status_counts": status_counts,
+        "scope_label": scope_label,
+        "scope_param": scope_param,
         "columns": [{"key": k, "label": lbl} for k, lbl in PO_LIST_COLUMNS],
         "rows": rows,
         "feishu_bitable_records": [
@@ -657,9 +671,10 @@ def export_po_list_bytes(
     fmt: str = "xlsx",
     market: str | None = None,
     factory: str | None = None,
+    date_scope: dict | str | None = None,
 ) -> bytes:
     """Serialize the Final PO LIST as formatted XLSX or UTF-8-BOM CSV for Feishu Kanban."""
-    data = build_final_po_list(db, role, batch_id=batch_id, market=market, factory=factory)
+    data = build_final_po_list(db, role, batch_id=batch_id, market=market, factory=factory, date_scope=date_scope)
     headers = [lbl for _, lbl in PO_LIST_COLUMNS]
     keys = [k for k, _ in PO_LIST_COLUMNS]
 
@@ -1185,19 +1200,267 @@ def _recompute_unlocked_batch_blocks(db) -> int:
     return unblocked_batches
 
 
-def export_exceptions_bytes(
-    db, role: str, snapshot_id: int | None = None, fmt: str = "xlsx"
-) -> bytes:
-    """Export categorized exceptions + copy-paste buyer error report table (.xlsx or .csv)."""
+def _resolve_snapshot_date_scope(
+    all_lines: list[PoLine], date_scope: dict | str | None
+) -> tuple[str | None, str | None, list[PoLine]]:
+    """Resolve a structured or compact string PO Create Date scope against actual snapshot PoLines."""
+    if not date_scope:
+        return None, None, list(all_lines)
+    all_dates = sorted({ln.po_create_date for ln in all_lines if ln.po_create_date}, reverse=True)
+    latest_dt = all_dates[0] if all_dates else dt.date.today()
+
+    def _to_date(ymd: list[int | None] | tuple[int | None, int, int]) -> dt.date:
+        y, m, d = ymd[0], int(ymd[1]), int(ymd[2])
+        if y:
+            return dt.date(int(y), m, d)
+        for cand in all_dates:
+            if cand.month == m and cand.day == d:
+                return cand
+        return dt.date(latest_dt.year, m, d)
+
+    spec: dict
+    if isinstance(date_scope, str):
+        s = date_scope.strip()
+        if not s:
+            return None, None, list(all_lines)
+        if s == "latest":
+            spec = {"mode": "latest"}
+        elif ".." in s:
+            p1, p2 = s.split("..", 1)
+            d1, d2 = dt.date.fromisoformat(p1), dt.date.fromisoformat(p2)
+            spec = {"mode": "range", "start": [d1.year, d1.month, d1.day], "end": [d2.year, d2.month, d2.day]}
+        elif s.startswith(">="):
+            d1 = dt.date.fromisoformat(s[2:])
+            spec = {"mode": "since", "start": [d1.year, d1.month, d1.day]}
+        elif s.startswith("<="):
+            d1 = dt.date.fromisoformat(s[2:])
+            spec = {"mode": "until", "end": [d1.year, d1.month, d1.day]}
+        elif len(s) == 7 and s[4] == "-":
+            yr, mo = int(s[:4]), int(s[5:7])
+            spec = {"mode": "month", "month": [yr, mo]}
+        else:
+            d1 = dt.date.fromisoformat(s)
+            spec = {"mode": "exact", "date": [d1.year, d1.month, d1.day]}
+    else:
+        spec = dict(date_scope)
+
+    mode = spec.get("mode")
+    if mode == "latest":
+        if not all_dates:
+            return "最新下单日", "latest", list(all_lines)
+        target = all_dates[0]
+        matched = [ln for ln in all_lines if ln.po_create_date == target]
+        return f"最新下单日 ({target.isoformat()})", target.isoformat(), matched
+
+    if mode == "exact":
+        target = _to_date(spec["date"])
+        matched = [ln for ln in all_lines if ln.po_create_date == target]
+        return f"PO Create = {target.isoformat()}", target.isoformat(), matched
+
+    if mode == "range":
+        d_start = _to_date(spec["start"])
+        d_end = _to_date(spec["end"])
+        if d_start > d_end:
+            d_start, d_end = d_end, d_start
+        matched = [ln for ln in all_lines if ln.po_create_date and d_start <= ln.po_create_date <= d_end]
+        return (
+            f"PO Create {d_start.isoformat()} ~ {d_end.isoformat()}",
+            f"{d_start.isoformat()}..{d_end.isoformat()}",
+            matched,
+        )
+
+    if mode == "since":
+        d_start = _to_date(spec["start"])
+        matched = [ln for ln in all_lines if ln.po_create_date and ln.po_create_date >= d_start]
+        return f"PO Create ≥ {d_start.isoformat()}", f">={d_start.isoformat()}", matched
+
+    if mode == "until":
+        d_end = _to_date(spec["end"])
+        matched = [ln for ln in all_lines if ln.po_create_date and ln.po_create_date <= d_end]
+        return f"PO Create ≤ {d_end.isoformat()}", f"<={d_end.isoformat()}", matched
+
+    if mode == "month":
+        yr_raw, mo = spec["month"]
+        yr = int(yr_raw) if yr_raw else next((d.year for d in all_dates if d.month == int(mo)), latest_dt.year)
+        matched = [
+            ln
+            for ln in all_lines
+            if ln.po_create_date and ln.po_create_date.year == yr and ln.po_create_date.month == int(mo)
+        ]
+        return f"PO Create = {yr}-{int(mo):02d}月", f"{yr}-{int(mo):02d}", matched
+
+    return None, None, list(all_lines)
+
+
+def analyze_snapshot_date_scope(
+    db,
+    role: str,
+    *,
+    snapshot_id: int | None = None,
+    date_scope: dict | str | None = None,
+    po: str | None = None,
+    sku: str | None = None,
+) -> dict:
+    """Analyze PO lines and open exceptions scoped to a specific PO Create Date (or PO/SKU), plus recent date distribution."""
     require(role, OPS, MINI, BOSS)
     sid = _latest_snapshot_id(db, snapshot_id)
+    all_lines = db.query(PoLine).filter_by(snapshot_id=sid).order_by(PoLine.id).all()
+    all_open_excs = db.query(PoException).filter_by(snapshot_id=sid, disposition="OPEN").all()
+
+    excs_by_lid: dict[int, list[PoException]] = defaultdict(list)
+    for ex in all_open_excs:
+        if ex.po_line_id:
+            excs_by_lid[int(ex.po_line_id)].append(ex)
+
+    # Recent PO Create Date buckets (newest 6 dates)
+    lines_by_date: dict[dt.date, list[PoLine]] = defaultdict(list)
+    for ln in all_lines:
+        if ln.po_create_date:
+            lines_by_date[ln.po_create_date].append(ln)
+    sorted_dates = sorted(lines_by_date.keys(), reverse=True)
+    recent_dates = []
+    for d in sorted_dates[:6]:
+        d_lines = lines_by_date[d]
+        d_excs = [e for ln in d_lines for e in excs_by_lid.get(ln.id, [])]
+        recent_dates.append(
+            {
+                "po_create_date": d.isoformat(),
+                "po_count": len({ln.po_nbr for ln in d_lines}),
+                "line_count": len(d_lines),
+                "qty": sum(int(ln.qty_original or 0) for ln in d_lines),
+                "open_exceptions": len(d_excs),
+                "block_exceptions": sum(1 for e in d_excs if e.severity == "BLOCK"),
+            }
+        )
+    latest_summary = recent_dates[0] if recent_dates else None
+
+    scope_label, scope_param, matched_lines = _resolve_snapshot_date_scope(all_lines, date_scope)
+    if po:
+        matched_lines = [ln for ln in matched_lines if str(ln.po_nbr) == str(po)]
+        scope_label = f"{scope_label + ' · ' if scope_label else ''}PO {po}"
+    if sku:
+        matched_lines = [ln for ln in matched_lines if str(ln.item_number) == str(sku)]
+        scope_label = f"{scope_label + ' · ' if scope_label else ''}SKU {sku}"
+
+    matched_lids = {ln.id for ln in matched_lines}
+    matched_pos = sorted({ln.po_nbr for ln in matched_lines})
+    scoped_excs = [
+        dict(
+            id=x.id,
+            po=x.po_nbr,
+            sku=x.item_number,
+            rule=x.rule_code,
+            rule_cn=RULE_CN.get(x.rule_code, x.rule_code),
+            severity=x.severity,
+            message=x.message,
+            suggestion=x.suggestion,
+            disposition=x.disposition,
+        )
+        for x in all_open_excs
+        if (x.po_line_id in matched_lids) or (x.po_line_id is None and x.po_nbr in set(matched_pos))
+    ]
+
+    # Map POs to batches and inspect if clean scoped POs share a container batch with older blocked POs
+    po_to_batches: dict[str, list[int]] = defaultdict(list)
+    co_packed_notes: list[dict] = []
+    matched_pos_set = set(matched_pos)
+    for b in db.query(Batch).order_by(Batch.id):
+        b_pos = {str(x["po"]) for x in b.lines}
+        overlap = sorted(b_pos & matched_pos_set)
+        if not overlap:
+            continue
+        for p_no in overlap:
+            if b.id not in po_to_batches[p_no]:
+                po_to_batches[p_no].append(b.id)
+        older_blocked = [
+            f"{x['po']}:{x['sku']}"
+            for x in b.lines
+            if str(x["po"]) not in matched_pos_set and x.get("blocked")
+        ]
+        if older_blocked:
+            co_packed_notes.append(
+                {
+                    "batch_id": b.id,
+                    "scoped_pos": overlap,
+                    "older_blocked_items": older_blocked[:4],
+                }
+            )
+
+    po_lines_preview = []
+    for ln in matched_lines[:30]:
+        ln_excs = excs_by_lid.get(ln.id, [])
+        bids = po_to_batches.get(ln.po_nbr, [])
+        po_lines_preview.append(
+            {
+                "po_create_date": ln.po_create_date.isoformat() if ln.po_create_date else "—",
+                "po": ln.po_nbr,
+                "sku": ln.item_number,
+                "factory": FACTORY_CN.get(ln.factory_code, ln.factory_code or "—"),
+                "qty": int(ln.qty_original or 0),
+                "unit_cbm": round(float(ln.unit_cbm or 0), 4),
+                "port": ln.destination_port or "—",
+                "ship_date": str(ln.ship_date_latest or "—"),
+                "batch_id": ("#" + "/#".join(str(i) for i in bids)) if bids else "已出运/不排柜",
+                "check_status": (
+                    f"❌ {len(ln_excs)}条异常({ln_excs[0].rule_code})"
+                    if any(e.severity == "BLOCK" for e in ln_excs)
+                    else (f"⚠️ {len(ln_excs)}条提示({ln_excs[0].rule_code})" if ln_excs else "✅ 校验通过(0异常)")
+                ),
+            }
+        )
+
+    return {
+        "snapshot_id": sid,
+        "total_snapshot_lines": len(all_lines),
+        "total_snapshot_pos": len({ln.po_nbr for ln in all_lines}),
+        "global_open_exceptions": len(all_open_excs),
+        "latest_date_summary": latest_summary,
+        "recent_dates": recent_dates,
+        "scope_label": scope_label or "全表累计快照",
+        "scope_param": scope_param,
+        "available_dates": [d.isoformat() for d in sorted_dates[:10]],
+        "matched_po_count": len(matched_pos),
+        "matched_line_count": len(matched_lines),
+        "matched_qty_total": sum(int(ln.qty_original or 0) for ln in matched_lines),
+        "matched_pos": matched_pos,
+        "matched_batches": sorted({bid for bids in po_to_batches.values() for bid in bids}),
+        "co_packed_notes": co_packed_notes,
+        "po_lines_preview": po_lines_preview,
+        "exceptions": scoped_excs,
+    }
+
+
+def export_exceptions_bytes(
+    db,
+    role: str,
+    snapshot_id: int | None = None,
+    fmt: str = "xlsx",
+    date_scope: dict | str | None = None,
+) -> bytes:
+    """Export categorized exceptions + copy-paste buyer error report table (.xlsx or .csv), optionally scoped by PO Create Date."""
+    require(role, OPS, MINI, BOSS)
+    sid = _latest_snapshot_id(db, snapshot_id)
+    all_lines = db.query(PoLine).filter_by(snapshot_id=sid).order_by(PoLine.id).all()
+    ln_by_id = {ln.id: ln for ln in all_lines}
+    scope_label, _scope_param, matched_lines = _resolve_snapshot_date_scope(all_lines, date_scope)
+    matched_lids = {ln.id for ln in matched_lines}
+    matched_pos = {ln.po_nbr for ln in matched_lines}
+
     excs = (
         db.query(PoException)
         .filter_by(snapshot_id=sid)
         .order_by(PoException.disposition, PoException.severity, PoException.rule_code, PoException.po_nbr)
         .all()
     )
+    if date_scope:
+        excs = [
+            x
+            for x in excs
+            if (x.po_line_id in matched_lids) or (x.po_line_id is None and x.po_nbr in matched_pos)
+        ]
+
     cols = [
+        "PO下单日期(PO Create)",
         "处理状态",
         "异常分类",
         "级别",
@@ -1211,7 +1474,27 @@ def export_exceptions_bytes(
         "可复制发买手报错说明(EN)",
     ]
     rows_out = []
+    if date_scope and not excs and matched_lines:
+        for ln in matched_lines:
+            rows_out.append(
+                [
+                    ln.po_create_date.isoformat() if ln.po_create_date else "—",
+                    "✅ 校验通过(0异常)",
+                    "无异常",
+                    "PASS",
+                    ln.po_nbr,
+                    ln.item_number,
+                    ln.factory_code,
+                    ln.destination_port,
+                    ln.qty_original,
+                    f"{scope_label} 订单主数据、箱规体积({ln.unit_cbm} CBM)、产地与渠道全部校验正常",
+                    "可直接进入排柜算柜",
+                    "",
+                ]
+            )
     for ex in excs:
+        ln_obj = ln_by_id.get(ex.po_line_id) if ex.po_line_id else None
+        create_str = ln_obj.po_create_date.isoformat() if (ln_obj and ln_obj.po_create_date) else "—"
         disp_cn = {
             "OPEN": "🔴 待处理",
             "SENT_TO_D7": "🟡 已出报错邮件·并行算柜中",
@@ -1227,6 +1510,7 @@ def export_exceptions_bytes(
             en_mail = f"PO {ex.po_nbr} (Item {ex.item_number}): Reorder placed before 1st shipment ATD. Please confirm ship window."
         rows_out.append(
             [
+                create_str,
                 disp_cn,
                 RULE_CN.get(ex.rule_code, ex.rule_code),
                 ex.severity,
@@ -1266,7 +1550,7 @@ def export_exceptions_bytes(
         cell.alignment = Alignment(horizontal="center", vertical="center")
     for r in safe_rows:
         ws.append(r)
-    for idx, width in enumerate([18, 24, 10, 14, 14, 10, 20, 10, 44, 34, 52], start=1):
+    for idx, width in enumerate([20, 18, 24, 10, 14, 14, 10, 20, 10, 44, 34, 52], start=1):
         ws.column_dimensions[get_column_letter(idx)].width = width
     buf = BytesIO()
     wb.save(buf)
@@ -1284,19 +1568,23 @@ def triage_and_resolve_exceptions(
     po: str | None = None,
     batch_id: int | None = None,
     snapshot_id: int | None = None,
+    date_scope: dict | str | None = None,
     note: str = "",
 ) -> dict:
-    """Conversational exception handling per Manual §3 & §12.1:
-    - 'guide': read-only 3-bucket triage + count of ready-to-pack batches
-    - 'mail_draft': generate copy-paste Walmart buyer error email & release buyer-error blocks for parallel packing
-    - 'fix_dim': fix SKU L*W*H (cm) or unit_cbm, update SkuMaster/PoLine/Batch, and resolve DIM_ANOMALY
-    - 'waive': acknowledge & release specific PO / batch / SKU exceptions for parallel packing
-    """
+    """Conversational exception handling per Manual §3 & §12.1, optionally scoped to a PO Create Date."""
     sid = _latest_snapshot_id(db, snapshot_id)
     if mode == "guide":
         require(role, OPS, MINI, BOSS)
     else:
         require(role, OPS, MINI)
+
+    scoped_lids: set[int] | None = None
+    scope_label: str | None = None
+    scope_param: str | None = None
+    if date_scope:
+        all_lines = db.query(PoLine).filter_by(snapshot_id=sid).all()
+        scope_label, scope_param, matched_lns = _resolve_snapshot_date_scope(all_lines, date_scope)
+        scoped_lids = {ln.id for ln in matched_lns}
 
     if mode == "fix_dim":
         if not sku:
@@ -1355,6 +1643,8 @@ def triage_and_resolve_exceptions(
             "updated_po_lines": updated_lines,
             "unblocked_batches": unblocked,
             "remaining_open": remain,
+            "scope_label": scope_label,
+            "scope_param": scope_param,
         }
 
     if mode == "mail_draft":
@@ -1365,6 +1655,8 @@ def triage_and_resolve_exceptions(
         )
         if po:
             q = q.filter(PoException.po_nbr == po)
+        if scoped_lids is not None:
+            q = q.filter(PoException.po_line_id.in_(scoped_lids))
         targets = q.order_by(PoException.po_nbr).all()
         mail_lines_en = []
         mail_rows = []
@@ -1386,7 +1678,7 @@ def triage_and_resolve_exceptions(
         unblocked = _recompute_unlocked_batch_blocks(db)
         db.commit()
         remain = db.query(PoException).filter_by(snapshot_id=sid, disposition="OPEN").count()
-        sample_en = "\n".join(mail_lines_en[:12]) or "- (No open buyer-side PO/Item mismatch)"
+        sample_en = "\n".join(mail_lines_en[:12]) or "- (No open buyer-side PO/Item mismatch in selected date scope)"
         if len(mail_lines_en) > 12:
             sample_en += f"\n- ... (Total {len(mail_lines_en)} lines, see attached Excel)"
         email_draft = (
@@ -1404,6 +1696,8 @@ def triage_and_resolve_exceptions(
             "remaining_open": remain,
             "email_draft": email_draft,
             "rows": mail_rows[:15],
+            "scope_label": scope_label,
+            "scope_param": scope_param,
         }
 
     if mode == "waive":
@@ -1411,7 +1705,7 @@ def triage_and_resolve_exceptions(
             PoException.snapshot_id == sid,
             PoException.disposition == "OPEN",
         )
-        scope = "指定异常"
+        scope = scope_label or "指定异常"
         if batch_id:
             b = db.get(Batch, batch_id)
             if not b:
@@ -1425,8 +1719,9 @@ def triage_and_resolve_exceptions(
         elif sku:
             q = q.filter(PoException.item_number == sku)
             scope = f"Item {sku}"
+        elif scoped_lids is not None:
+            q = q.filter(PoException.po_line_id.in_(scoped_lids), ~PoException.rule_code.in_(("DIM_ANOMALY", "MASTER_MISSING")))
         else:
-            # Never blindly waive missing/corrupt CBM — only waive non-dimension anomalies so solver still has valid CBM
             q = q.filter(~PoException.rule_code.in_(("DIM_ANOMALY", "MASTER_MISSING")))
             scope = "全部非箱规类告警/阻断"
         targets = q.all()
@@ -1443,10 +1738,14 @@ def triage_and_resolve_exceptions(
             "handled_count": len(targets),
             "unblocked_batches": unblocked,
             "remaining_open": remain,
+            "scope_label": scope_label,
+            "scope_param": scope_param,
         }
 
-    # mode == "guide": 3-bucket summary + ready batches
+    # mode == "guide": 3-bucket summary + ready batches (scoped if date_scope given)
     open_excs = db.query(PoException).filter_by(snapshot_id=sid, disposition="OPEN").all()
+    if scoped_lids is not None:
+        open_excs = [x for x in open_excs if x.po_line_id in scoped_lids]
     by_rule = Counter(x.rule_code for x in open_excs)
     dim_skus = sorted({x.item_number for x in open_excs if x.rule_code in ("DIM_ANOMALY", "MASTER_MISSING")})
     buyer_cnt = sum(by_rule[k] for k in ("ORIGIN_MISMATCH", "CHANNEL_MISMATCH", "NEW_ITEM_REORDER"))
@@ -1460,6 +1759,8 @@ def triage_and_resolve_exceptions(
     return {
         "mode": "guide",
         "snapshot_id": sid,
+        "scope_label": scope_label,
+        "scope_param": scope_param,
         "total_open": len(open_excs),
         "buyer_cnt": buyer_cnt,
         "dim_cnt": dim_cnt,

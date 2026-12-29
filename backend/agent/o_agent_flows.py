@@ -292,12 +292,13 @@ def handle_po_list(turn, ent: dict, text: str) -> None:
     bid = ent.get("batch_id") if ent.get("_batch_explicit") else None
     market = "CA" if "加拿大" in text or "加区" in text else ("US" if "美国" in text or "美区" in text else None)
     fac = ent.get("factory")
+    d_scope = ent.get("date_scope")
     wants_sync = any(w in text for w in ("同步", "推送", "推到飞书", "发到飞书")) and role in (OPS, MINI, *DOC)
 
     data = turn.tool(
         "po_list.build_final_po_list",
         "汇总最终版 PO LIST",
-        lambda db: pl.build_final_po_list(db, role, batch_id=bid, market=market, factory=fac),
+        lambda db: pl.build_final_po_list(db, role, batch_id=bid, market=market, factory=fac, date_scope=d_scope),
     )
     sync_res = None
     if wants_sync:
@@ -311,11 +312,14 @@ def handle_po_list(turn, ent: dict, text: str) -> None:
     qs_parts = []
     if bid:
         qs_parts.append(f"batch_id={bid}")
+    if data.get("scope_param"):
+        qs_parts.append(f"date_scope={data['scope_param']}")
     qs_xlsx = ("?" + "&".join([*qs_parts, "fmt=xlsx"])) if qs_parts else "?fmt=xlsx"
     qs_csv = ("?" + "&".join([*qs_parts, "fmt=csv"])) if qs_parts else "?fmt=csv"
+    scope_tag = f"_{data['scope_param']}" if data.get("scope_param") else ""
 
     dl_xlsx = A(
-        f"dl-polist-xlsx-{bid or 'all'}",
+        f"dl-polist-xlsx-{bid or 'all'}{scope_tag}",
         "下载最终版 PO LIST (.xlsx)",
         "primary",
         "export",
@@ -324,12 +328,12 @@ def handle_po_list(turn, ent: dict, text: str) -> None:
             "batch_id": bid,
             "fmt": "xlsx",
             "download_url": f"/api/core/export/po_list{qs_xlsx}",
-            "filename": f"FINAL_PO_LIST_{bid or 'ALL'}.xlsx",
+            "filename": f"FINAL_PO_LIST_{bid or 'ALL'}{scope_tag}.xlsx",
         },
         role=role,
     )
     dl_csv = A(
-        f"dl-polist-csv-{bid or 'all'}",
+        f"dl-polist-csv-{bid or 'all'}{scope_tag}",
         "下载飞书多维表格导入版 (.csv)",
         "secondary",
         "export",
@@ -338,7 +342,7 @@ def handle_po_list(turn, ent: dict, text: str) -> None:
             "batch_id": bid,
             "fmt": "csv",
             "download_url": f"/api/core/export/po_list{qs_csv}",
-            "filename": f"FINAL_PO_LIST_{bid or 'ALL'}.csv",
+            "filename": f"FINAL_PO_LIST_{bid or 'ALL'}{scope_tag}.csv",
         },
         role=role,
     )
@@ -780,11 +784,24 @@ def handle_otif_delay(turn, ent: dict, text: str, no_batch_fn) -> None:
         turn.suggested = [f"把 {bid} 延期 {delay_days} 天拆柜重算", f"确认 {bid} 延期 {delay_days} 天改船期", f"生成 {bid} 的 D7 修订表"]
 
 
-def exception_download_action(role: str, snap_id: int | None = None) -> dict:
-    qs = f"?batch_id={snap_id}&fmt=xlsx" if snap_id else "?fmt=xlsx"
+def exception_download_action(
+    role: str, snap_id: int | None = None, date_scope_param: str | None = None
+) -> dict:
+    parts = ["fmt=xlsx"]
+    if snap_id:
+        parts.insert(0, f"batch_id={snap_id}")
+    if date_scope_param:
+        parts.append(f"date_scope={date_scope_param}")
+    qs = "?" + "&".join(parts)
+    lbl = (
+        f"下载 {date_scope_param} 专项校验表 (.xlsx)"
+        if date_scope_param
+        else "下载异常分流与买手报错单 (.xlsx)"
+    )
+    suffix = f"_{date_scope_param}" if date_scope_param else ""
     return A(
-        f"dl-exceptions-{snap_id or 'latest'}",
-        "下载异常分流与买手报错单 (.xlsx)",
+        f"dl-exceptions-{snap_id or 'latest'}{suffix}",
+        lbl,
         "primary",
         "export",
         {
@@ -792,10 +809,191 @@ def exception_download_action(role: str, snap_id: int | None = None) -> dict:
             "batch_id": snap_id,
             "fmt": "xlsx",
             "download_url": f"/api/core/export/exceptions{qs}",
-            "filename": f"EXCEPTION_TRIAGE_LIST_{snap_id or 'LATEST'}.xlsx",
+            "filename": f"EXCEPTION_TRIAGE_LIST_{snap_id or 'LATEST'}{suffix}.xlsx",
         },
         role=role,
     )
+
+
+def build_scoped_exception_card(role: str, snap_id: int | None, analysis: dict) -> tuple[dict, str, dict, list[str]]:
+    """Render a date/PO-scoped validation & exception card (never polluting with older backlog rows)."""
+    scope_lbl = analysis["scope_label"]
+    scope_param = analysis.get("scope_param")
+    excs = analysis["exceptions"]
+    global_cnt = analysis["global_open_exceptions"]
+    filtered_out = max(0, global_cnt - len(excs))
+    dl_act = exception_download_action(role, analysis["snapshot_id"], scope_param)
+
+    if analysis["matched_line_count"] == 0:
+        avail = "、".join(analysis.get("available_dates") or []) or "暂无日期数据"
+        summary_txt = (
+            f"在当前最新快照（共 {analysis['total_snapshot_lines']} 行 / {analysis['total_snapshot_pos']} 个 PO）中，未找到满足「**{scope_lbl}**」的订单行。\n"
+            f"本表中最新的 PO Create 下单日期依次为：**{avail}**。你可以直接说「只分析 {(analysis.get('available_dates') or ['最新日期'])[0]} 的 PO 异常」。"
+        )
+        recent_tbl = C.table(
+            [
+                ("po_create_date", "PO Create 下单日"),
+                ("po_count", "PO数"),
+                ("line_count", "订单行数"),
+                ("qty", "总台数"),
+                ("open_exceptions", "待处理异常数"),
+                ("block_exceptions", "阻断数"),
+            ],
+            analysis.get("recent_dates") or [],
+        )
+        card = C.card(
+            "table",
+            f"未找到该日期订单 · {scope_lbl}",
+            summary_txt,
+            badges=["按日期精准筛选", "0 行命中"],
+            metrics=[
+                M("匹配 PO", 0, "个"),
+                M("匹配订单行", 0, "行"),
+                M("异常总数", 0, "条"),
+                M("静默跳船期", 0, "条"),
+                M("数量静默变化", 0, "条"),
+            ],
+            table_data=recent_tbl,
+            actions=[],
+        )
+        latest_d = (analysis.get("available_dates") or ["最新日期"])[0]
+        return card, summary_txt, recent_tbl, [f"只分析 {latest_d} 的 PO 异常", "查看全部异常", "输出最终版 PO LIST 对接飞书"]
+
+    if not excs:
+        pos_preview = "、".join(analysis["matched_pos"][:6])
+        batches_txt = (
+            "、".join(f"#{b}" for b in analysis["matched_batches"][:6])
+            if analysis["matched_batches"]
+            else "暂无排柜批次"
+        )
+        co_note_txt = ""
+        if analysis.get("co_packed_notes"):
+            co_parts = [
+                f"批次 #{n['batch_id']}（含同船期历史老单 {', '.join(n['older_blocked_items'][:2])} 待放行）"
+                for n in analysis["co_packed_notes"][:3]
+            ]
+            co_note_txt = (
+                f"\n💡 **同柜拼箱提示**：因单张 PO 台数较少，系统已按「同目的港+同船期」将这批新 PO 自动归入 {batches_txt}；"
+                f"其中 {'；'.join(co_parts)}。如需连同柜老单一起排柜，说一句「生成买手异常报错邮件并并行放行算柜」即可整柜算柜！"
+            )
+        summary_txt = (
+            f"已严格按你指定的「**{scope_lbl}**」做专项异常校验（已自动过滤排除全表其余历史存量的 {filtered_out} 条旧异常）：\n"
+            f"命中 **{analysis['matched_po_count']} 个新 PO**（{pos_preview}），共 **{analysis['matched_line_count']} 行 / 合计 {analysis['matched_qty_total']} 台**（归属批次：{batches_txt}），"
+            f"车型主数据、箱规体积、产地与渠道 **0 条异常，全部校验通过 ✅**！"
+            + co_note_txt
+        )
+        tbl = C.table(
+            [
+                ("po_create_date", "下单日"),
+                ("po", "PO号"),
+                ("sku", "SKU"),
+                ("factory", "工厂"),
+                ("qty", "数量"),
+                ("unit_cbm", "单台CBM"),
+                ("port", "目的港"),
+                ("ship_date", "船期"),
+                ("batch_id", "归属批次"),
+                ("check_status", "校验结论"),
+            ],
+            analysis["po_lines_preview"],
+        )
+        card = C.card(
+            "table",
+            f"订单专项校验通过 · {scope_lbl}（0 条异常）",
+            summary_txt,
+            badges=["按PO Create精准校验", scope_lbl, "0 条异常 ✅", f"已过滤历史 {filtered_out} 条"],
+            metrics=[
+                M("本范围 PO", analysis["matched_po_count"], "个", "success"),
+                M("本范围行数", analysis["matched_line_count"], "行", "success"),
+                M("合计台数", analysis["matched_qty_total"], "台"),
+                M("异常总数", 0, "条", "success"),
+                M("静默跳船期", 0, "条"),
+                M("数量静默变化", 0, "条"),
+            ],
+            table_data=tbl,
+            actions=[dl_act],
+        )
+        first_bid = (analysis["matched_batches"] or [None])[0]
+        sugg = [
+            f"输出 {scope_param} 的最终版 PO LIST" if scope_param else "输出最终版 PO LIST 对接飞书",
+            f"帮我算一下 {first_bid} 的柜子" if first_bid else "看看所有批次",
+            "生成买手异常报错邮件并并行放行算柜" if analysis.get("co_packed_notes") else "查看全部异常",
+        ]
+        return card, summary_txt, tbl, sugg
+
+    sev = Counter(r["severity"] for r in excs)
+    rule = Counter(r["rule"] for r in excs)
+    sev_rank = {"BLOCK": 0, "WARN": 1, "INFO": 2}
+    ordered = sorted(excs, key=lambda r: (sev_rank.get(r["severity"], 9), r["po"], r["sku"]))
+    tbl = C.table(
+        [("po", "PO"), ("sku", "SKU"), ("rule", "规则"), ("severity", "级别"), ("message", "说明"), ("suggestion", "建议")],
+        [
+            {
+                "po": r["po"],
+                "sku": r["sku"],
+                "rule": r["rule"],
+                "severity": r["severity"],
+                "message": r["message"],
+                "suggestion": r["suggestion"],
+            }
+            for r in ordered[:25]
+        ],
+    )
+    dim_sku = next((r["sku"] for r in ordered if r["rule"] in ("DIM_ANOMALY", "MASTER_MISSING")), "688933902")
+    summary_txt = (
+        f"已严格按你指定的「**{scope_lbl}**」过滤校验（全表历史累计 {global_cnt} 条异常，已自动排除其余日期 {filtered_out} 条）：\n"
+        f"当前范围内命中 **{analysis['matched_po_count']} 个 PO / {analysis['matched_line_count']} 行**，共扫描出 **{len(excs)} 条**待处理异常："
+        f"BLOCK {sev.get('BLOCK', 0)} 条、WARN {sev.get('WARN', 0)} 条、INFO {sev.get('INFO', 0)} 条。"
+    )
+    card = C.card(
+        "table",
+        f"订单专项异常扫描 · {scope_lbl}（{len(excs)} 条异常）",
+        summary_txt,
+        badges=["按PO Create精准校验", scope_lbl, f"{len(excs)} 条待处理", f"BLOCK {sev.get('BLOCK', 0)}"],
+        metrics=[
+            M("本范围 PO", analysis["matched_po_count"], "个"),
+            M("异常总数", len(excs), "条", "warning" if excs else "success"),
+            M("BLOCK 阻断", sev.get("BLOCK", 0), "条", "danger" if sev.get("BLOCK") else "normal"),
+            M("WARN 警告", sev.get("WARN", 0), "条", "warning" if sev.get("WARN") else "normal"),
+            M("静默跳船期", rule.get("SHIP_DATE_JUMP", 0), "条"),
+            M("数量静默变化", rule.get("QTY_SILENT_CHANGE", 0), "条"),
+        ],
+        table_data=tbl,
+        actions=[dl_act],
+    )
+    sugg = [
+        f"生成 {scope_param} PO 的买手报错邮件并放行" if scope_param else "生成买手异常报错邮件并并行放行算柜",
+        f"修正 {dim_sku} 箱规 160x27x87",
+        "查看全部异常",
+    ]
+    return card, summary_txt, tbl, sugg
+
+
+def handle_scoped_exceptions(turn, ent: dict, text: str) -> None:
+    """Handle date/PO/SKU-scoped PO & exception analysis without scanning the entire historical backlog."""
+    role = turn.role
+    snap_id = turn.ctx.get("last_snapshot_id")
+    d_scope = ent.get("date_scope")
+    if d_scope:
+        turn.ctx["active_date_scope"] = d_scope
+    analysis = turn.tool(
+        "po_list.analyze_snapshot_date_scope",
+        "按指定下单日期专项校验订单与异常",
+        lambda db: pl.analyze_snapshot_date_scope(
+            db,
+            role,
+            snapshot_id=snap_id,
+            date_scope=d_scope,
+            po=ent.get("po"),
+            sku=ent.get("sku"),
+        ),
+    )
+    card, summary_txt, tbl, sugg = build_scoped_exception_card(role, snap_id, analysis)
+    turn.cards.append(card)
+    turn.drawer = C.detail_drawer(f"{analysis['scope_label']} 明细", tbl)
+    turn.assistant = summary_txt
+    turn.tag = C.TAG_A2
+    turn.suggested = sugg
 
 
 def handle_resolve_exceptions(turn, ent: dict, text: str) -> None:
@@ -803,13 +1001,18 @@ def handle_resolve_exceptions(turn, ent: dict, text: str) -> None:
     role = turn.role
     low = text.lower()
     snap_id = turn.ctx.get("last_snapshot_id")
+    if ent.get("clear_date_scope"):
+        turn.ctx.pop("active_date_scope", None)
+    d_scope = ent.get("date_scope") or turn.ctx.get("active_date_scope")
+    if ent.get("date_scope"):
+        turn.ctx["active_date_scope"] = ent["date_scope"]
 
     if ent.get("lwh_cm") or ent.get("unit_cbm") or any(w in low for w in ("箱规", "长宽高", "cbm", "体积")):
         mode = "fix_dim"
     elif any(w in low for w in ("报错邮件", "买手报错", "买手异常", "邮件草稿", "生成报错")):
         mode = "mail_draft"
     elif any(w in low for w in ("放行", "解除阻断", "并行算柜", "已发邮件")):
-        mode = "waive" if (ent.get("po") or ent.get("batch_id") or ent.get("sku")) else "mail_draft"
+        mode = "waive" if (ent.get("po") or ent.get("batch_id") or ent.get("sku") or d_scope) else "mail_draft"
     else:
         mode = "guide"
 
@@ -826,10 +1029,11 @@ def handle_resolve_exceptions(turn, ent: dict, text: str) -> None:
             po=ent.get("po"),
             batch_id=ent.get("batch_id"),
             snapshot_id=snap_id,
+            date_scope=d_scope,
             note=text,
         ),
     )
-    dl_act = exception_download_action(role, snap_id)
+    dl_act = exception_download_action(role, snap_id, res.get("scope_param"))
 
     if mode == "fix_dim":
         dim_str = (

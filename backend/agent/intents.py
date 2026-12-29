@@ -586,7 +586,11 @@ def classify_intent(text: str, ent: dict) -> str:
     if has("甩柜", "风险", "拍板", "决策", "怎么办", "怎么处理", "如何处置", "risk"):
         return "risk"
 
-    # ---- 8. batch overview ------------------------------------------------
+    # ---- 8. batch overview & date-scoped PO inspection --------------------
+    if ent.get("date_scope") and not has("导出", "下载", "船期", "顺延", "延期") and has(
+        "po", "订单", "新单", "分析", "校验", "检查", "扫描", "只看", "仅看", "看看", "查看"
+    ):
+        return "exceptions"
     if _looks_like_batch_query(text):
         return "batch"
 
@@ -598,6 +602,92 @@ def classify_intent(text: str, ent: dict) -> str:
 def extract_iso_date(text: str) -> str | None:
     m = re.search(r"(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)", text)
     return m.group(1) if m else None
+
+
+def extract_date_scope(text: str) -> dict | None:
+    """Extract PO Create Date filter from natural Chinese/numeric text (e.g. '12月23日', '2026-12-23', '12.16-12.23', '12月16日之后', '最新日期')."""
+    if not text:
+        return None
+    t = _norm(text)
+    low = t.lower()
+    # Ignore ship-date modification commands ("船期改到 2027-04-02") unless explicitly mentioning PO/下单/create/异常/校验
+    if any(w in low for w in ("船期改", "改船期", "顺延船期", "船期顺延", "船期延后")) and not any(
+        w in low for w in ("异常", "校验", "create", "下单")
+    ):
+        return None
+    if any(w in low for w in ("全部异常", "全局异常", "所有异常", "全表异常", "取消日期筛选")):
+        return None
+
+    def _valid_ymd(y_s: str | None, m_s: str, d_s: str) -> list[int | None] | None:
+        yr = int(y_s) if y_s else None
+        mo, dy = int(m_s), int(d_s)
+        if not (1 <= mo <= 12 and 1 <= dy <= 31):
+            return None
+        return [yr, mo, dy]
+
+    # 1. Explicit date range: "2026-12-16到2026-12-23", "12月16日-12月23日", "12.16~12.23"
+    rng_pat = (
+        r"(?<!\d)(?:(20\d{2})\s*[年\-/.])?\s*(1[0-2]|0?[1-9])\s*[月\-/.]\s*(3[01]|[12]\d|0?[1-9])\s*[日号]?"
+        r"\s*(?:到|至|~|～|—)\s*"
+        r"(?:(20\d{2})\s*[年\-/.])?\s*(1[0-2]|0?[1-9])\s*[月\-/.]\s*(3[01]|[12]\d|0?[1-9])\s*[日号]?(?!\d)"
+    )
+    m = re.search(rng_pat, t)
+    if not m:
+        # Also allow "12月16日-12月23日" or "12.16-12.23" with hyphen between two MD expressions
+        rng_pat2 = (
+            r"(?<!\d)(?:(20\d{2})\s*年)?\s*(1[0-2]|0?[1-9])\s*(?:月|\.)\s*(3[01]|[12]\d|0?[1-9])\s*[日号]?"
+            r"\s*-\s*"
+            r"(?:(20\d{2})\s*年)?\s*(1[0-2]|0?[1-9])\s*(?:月|\.)\s*(3[01]|[12]\d|0?[1-9])\s*[日号]?(?!\d)"
+        )
+        m = re.search(rng_pat2, t)
+    if m:
+        s_ymd = _valid_ymd(m.group(1), m.group(2), m.group(3))
+        e_ymd = _valid_ymd(m.group(4) or m.group(1), m.group(5), m.group(6))
+        if s_ymd and e_ymd:
+            return {"mode": "range", "start": s_ymd, "end": e_ymd, "raw": m.group(0).strip()}
+
+    # 2. Single date with Chinese 月/日, ISO YYYY-MM-DD / YYYY/MM/DD, or MM/DD / MM.DD
+    single_candidates: list[tuple[int, int, list[int | None], str]] = []
+    for pat, needs_ctx in (
+        (r"(?<!\d)(?:(20\d{2})\s*年\s*)?(1[0-2]|0?[1-9])\s*月\s*(3[01]|[12]\d|0?[1-9])\s*[日号]?(?!\d)", False),
+        (r"(?<!\d)(20\d{2})\s*[\-/.]\s*(1[0-2]|0?[1-9])\s*[\-/.]\s*(3[01]|[12]\d|0?[1-9])(?!\d)", False),
+        (r"(?<![\dA-Za-z.])()(1[0-2]|0?[1-9])\s*/\s*(3[01]|[12]\d|0?[1-9])(?![\d/])", True),
+        (r"(?<![\dA-Za-z.])()(1[0-2]|0?[1-9])\.(3[01]|[12]\d|0?[1-9])(?![\d.]|\s*(?:cbm|m3|m³|cm|kg|%|万|元|倍))", True),
+    ):
+        if needs_ctx and not any(w in low for w in ("po", "订单", "异常", "校验", "分析", "下单", "create", "只看", "仅看")):
+            continue
+        for sm in re.finditer(pat, t, flags=re.I):
+            ymd = _valid_ymd(sm.group(1) or None, sm.group(2), sm.group(3))
+            if ymd:
+                single_candidates.append((sm.start(), sm.end(), ymd, sm.group(0).strip()))
+        if single_candidates:
+            break
+
+    if single_candidates:
+        st_i, ed_i, ymd, raw_s = single_candidates[0]
+        after_txt = t[ed_i : ed_i + 8]
+        before_txt = t[max(0, st_i - 6) : st_i]
+        if re.match(r"^\s*(?:及)?(?:以后|之后|以来|起|往后)", after_txt) or "从" in before_txt or "自" in before_txt:
+            return {"mode": "since", "start": ymd, "raw": raw_s}
+        if (re.match(r"^\s*(?:及)?(?:以前|之前|为止)", after_txt) or "截至" in before_txt) and not any(
+            w in low for w in ("只看", "只分析", "仅看", "仅分析", "只校验")
+        ):
+            return {"mode": "until", "end": ymd, "raw": raw_s}
+        return {"mode": "exact", "date": ymd, "raw": raw_s}
+
+    # 3. Month scope: "2026年12月的PO", "12月份PO异常"
+    mm = re.search(r"(?<!\d)(?:(20\d{2})\s*年\s*)?(1[0-2]|0?[1-9])\s*月(?:份)?(?!\s*\d)", t)
+    if mm and any(w in low for w in ("po", "订单", "异常", "校验", "分析", "下单")):
+        yr = int(mm.group(1)) if mm.group(1) else None
+        return {"mode": "month", "month": [yr, int(mm.group(2))], "raw": mm.group(0).strip()}
+
+    # 4. Latest PO Create Date keywords ("最新日期的PO", "最新一批PO异常", "最后一天PO")
+    if any(
+        w in low
+        for w in ("最新日期", "最新一天", "最后一天", "最新下单", "最新一批", "最新po", "最新的po", "新下的po", "新下po", "新增po", "当天的po")
+    ):
+        return {"mode": "latest", "raw": "最新下单日"}
+    return None
 
 
 def parse(
@@ -613,6 +703,8 @@ def parse(
     visible_batches = visible_batches or []
     batch_ids, missing = extract_batches(text, all_batch_ids)
     lwh_cm, unit_cbm = extract_lwh_and_cbm(text)
+    date_scope = extract_date_scope(text)
+    clear_date_scope = any(w in text.lower() for w in ("全部异常", "全局异常", "所有异常", "全表异常", "取消日期筛选"))
     ent: dict = {
         "batch_ids": batch_ids,
         "missing_batches": missing,
@@ -624,6 +716,8 @@ def parse(
         "category": extract_category(text),
         "delay_days": extract_delay(text),
         "new_ship_date": extract_iso_date(text),
+        "date_scope": date_scope,
+        "clear_date_scope": clear_date_scope,
         "port_fee": extract_port_fee(text),
         "inventory": extract_inventory(text),
         "result": extract_inspection_result(text),
