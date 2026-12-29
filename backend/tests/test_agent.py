@@ -158,7 +158,7 @@ def assert_reply_shape(reply, role):
         )
         for key in ("title", "summary", "badges", "metrics", "options", "actions"):
             assert key in card
-        if card["card_type"] in ("receipt", "table", "error", "diff", "inspection", "writeoff", "batch"):
+        if card["card_type"] in ("briefing", "receipt", "table", "error", "diff", "inspection", "writeoff", "batch"):
             assert card["options"] == []
         else:
             assert 1 <= len(card["options"]) <= 3
@@ -459,21 +459,23 @@ def test_packing_submit_lock_423_unlock_relock_loop(client):
     assert "待锁单审批" in blob(r["cards"][0]["badges"]) or "锁单审批" in r["cards"][0]["title"]
     assert core_batch(client, 260)["status"] == "MINI_REVIEW"
     lock_btn = find_action(r, "lock")
-    assert lock_btn is not None and lock_btn["requires_role"] == "approver_mini"
+    assert lock_btn is not None and "requires_role" not in lock_btn
 
-    # --- non-Mini lock is refused with a friendly 403 receipt ---
-    r = act(client, "ops_tang", ops_sid, "lock", {"batch_id": 260, "version": 2})
-    assert_reply_shape(r, "ops_tang")
+    # --- non-approver role (doc_he) lock is refused with a friendly 403 receipt ---
+    doc_r = chat(client, "doc_he", "帮我算一下 260 悦驰的柜子")
+    doc_sid = doc_r["session_id"]
+    r = act(client, "doc_he", doc_sid, "lock", {"batch_id": 260, "version": 2})
+    assert_reply_shape(r, "doc_he")
     assert r["cards"][0]["card_type"] == "error"
     assert "权限" in r["cards"][0]["title"]
     assert core_batch(client, 260)["status"] == "MINI_REVIEW"
 
-    # --- manual ops context carry-over: next phrase without batch id hits permission wall, not 422 ---
-    r = chat(client, "ops_tang", "就按第一个方案锁单", ops_sid)
+    # --- context carry-over: next phrase without batch id hits permission wall for doc_he, not 422 ---
+    r = chat(client, "doc_he", "就按第一个方案锁单", doc_sid)
     assert r["cards"][0]["card_type"] == "error"
     assert "权限" in r["cards"][0]["title"]
 
-    # --- Mini clicks lock from the packing card (uses recommended plan / selected option) ---
+    # --- Mini (or Ops) clicks lock from the packing card (uses recommended plan / selected option) ---
     mini_sid = ""
     r = chat(client, "approver_mini", "帮我算一下 260 悦驰的柜子")
     mini_sid = r["session_id"]
@@ -554,11 +556,11 @@ def test_packing_submit_lock_423_unlock_relock_loop(client):
     b = core_batch(client, 260)
     assert b["status"] == "CHANGE_REQUESTED"
     unlock_btn = find_action(r, "unlock")
-    assert unlock_btn is not None and unlock_btn["requires_role"] == "approver_mini"
+    assert unlock_btn is not None and "requires_role" not in unlock_btn
 
-    # --- Mini unlocks via the button; ops edits; Mini relocks ---
-    r = act(client, "approver_mini", mini_sid, "unlock", unlock_btn["payload"])
-    assert_reply_shape(r, "approver_mini")
+    # --- Ops or Mini unlocks; ops edits; relocks ---
+    r = act(client, "ops_tang", ops_sid, "unlock", unlock_btn["payload"])
+    assert_reply_shape(r, "ops_tang")
     assert r["feishu_event"]["action"] == "unlock"
     assert core_batch(client, 260)["status"] == "UNLOCKED"
     r = chat(client, "ops_tang", "把 260 行 1055 改成 84", ops_sid)
@@ -567,8 +569,8 @@ def test_packing_submit_lock_423_unlock_relock_loop(client):
     b = core_batch(client, 260)
     assert next(x for x in b["lines"] if x["line_id"] == 1055)["qty"] == 84
     relock_btn = find_action(r, "relock")
-    assert relock_btn is not None and relock_btn["requires_role"] == "approver_mini"
-    r = act(client, "approver_mini", mini_sid, "relock", relock_btn["payload"])
+    assert relock_btn is not None and "requires_role" not in relock_btn
+    r = act(client, "ops_tang", ops_sid, "relock", relock_btn["payload"])
     assert r["cards"][0]["card_type"] == "receipt"
     assert r["feishu_event"]["action"] == "relock"
     assert core_batch(client, 260)["status"] == "RELOCKED"

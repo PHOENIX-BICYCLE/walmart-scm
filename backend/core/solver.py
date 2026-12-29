@@ -148,7 +148,11 @@ def solve(
             res.update(
                 capital_wan_days=round(held * delay_days / 10000, 2), unpriced=unpriced
             )
-        plan = Plan(batch_id=b.id, data=dict(version=b.version, solution=deepcopy(res)))
+        lines_sig = [[int(x["line_id"]), int(x["qty"])] for x in b.lines]
+        plan = Plan(
+            batch_id=b.id,
+            data=dict(version=b.version, lines_sig=lines_sig, solution=deepcopy(res)),
+        )
         db.add(plan)
         db.flush()
         res["plan_id"] = plan.id

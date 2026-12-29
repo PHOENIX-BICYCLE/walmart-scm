@@ -43,12 +43,27 @@ EVENT_ACTION_CN = {
     "plan": "纳入规划",
     "submit": "提交锁单审批",
     "lock": "审批并锁单",
+    "reject": "驳回D7退回重调",
     "request": "申请变更解锁",
     "unlock": "授权解锁",
     "relock": "重新锁定",
     "edit": "调整数量",
     "feedback": "工厂实装回填",
     "inspection": "验货登记",
+    "bv_factory_ready": "工厂货好申请验货",
+    "bv_book_bv": "预约BV验货",
+    "bv_submit_payment": "单证提ERP验货付款",
+    "bv_upload_slip": "单证已转付款水单",
+    "bv_send_bv_invoice": "发水单给BV并催票",
+    "bv_invoice_closed": "BV正式发票闭环",
+    "revlog_submit": "已提系统Revision Log",
+    "revlog_approve": "Revision Log终审通过",
+    "cancel_requested": "申请取消PO(待审批)",
+    "cancel_po": "PO已取消并冲回",
+    "shortage_alert": "工厂上报缺料/交期预警",
+    "vessel_check": "单证核查替代船期",
+    "shipdate_delayed": "确认延期改船期",
+    "po_list_sync": "最终版PO LIST同步飞书",
     "writeoff": "要货单核销",
     "virtual": "补录虚拟要货单",
     "decision": "风险拍板",
@@ -66,10 +81,12 @@ ALLOW_MAIL = (OPS, MINI)
 ALLOW_DECIDE = (MINI, BOSS)
 ALLOW_D7 = (OPS, MINI, *DOC)
 ALLOW_PLAN = (OPS, MINI)
+ALLOW_LOCK = (OPS, MINI)
 ALLOW_REQUEST = (OPS, *DOC)
 ALLOW_INSPECT = (OPS,)
 ALLOW_VIRTUAL = (OPS, *DOC)
 ALLOW_EXCEPTIONS = (OPS, MINI, BOSS)
+ALLOW_PO_LIST = (OPS, MINI, BOSS, *DOC)
 
 TAG_A1 = "Agent 1 机密预测"
 TAG_A2 = "Agent 2 执行风控"
@@ -79,11 +96,11 @@ TAGS = (TAG_A1, TAG_A2, TAG_BOTH)
 # Suggested prompts for the home briefing — exactly six per role, permission filtered.
 SUGGESTED_PROMPTS: dict[str, list[str]] = {
     OPS: [
+        "看看今日 7 类超期预警",
         "拉一下邮箱最新的 Revision Log",
         "看看最近订单有什么异常和静默跳船期",
         "帮我算一下 260 悦驰的柜子",
-        "丹凤 261 排柜对比返表",
-        "登记 261 批次验货通过",
+        "输出最终版 PO LIST 对接飞书",
         "看看 75 天备料预测结论",
     ],
     DOC_GAN: [
@@ -91,48 +108,48 @@ SUGGESTED_PROMPTS: dict[str, list[str]] = {
         "查一下印尼产地证核销和缺口",
         "查一下 0130813954 对应的报关要货单号",
         "补录虚拟要货单 261 677770290 26 件 单号 V-0130813954",
-        "看看 261 现在走到哪个节点了",
-        "导出 261 返表",
+        "登记 261 验货水单已付",
+        "输出自行车最终版 PO LIST",
     ],
     DOC_HE: [
         "帮我算一下 260 悦驰的柜子",
         "帮我 260 核销要货单",
         "查一下印尼产地证核销和缺口",
-        "看看 260 批次走到哪个节点了",
-        "导出 260 报关清单",
+        "登记 260 验货水单已付",
         "补录虚拟要货单 260 677619099 86 件 单号 V-0130813953",
+        "输出锂电最终版 PO LIST",
     ],
     MINI: [
         "今天有什么急事待拍板",
-        "看看 75 天备料预测和资金占用",
         "审批并锁单 260",
-        "看看飞书最近推送记录",
+        "不同意 260 方案退回重调",
         "生成 260 的 D7 修订表",
-        "查看 261 批次控制塔",
+        "输出最终版 PO LIST 对接飞书",
+        "看看 75 天备料预测和资金占用",
     ],
     FACT_YC: [
-        "看看 260 批次走到哪个节点了",
-        "回填 260 实装数量",
         "看看悦驰本厂的批次",
-        "看看飞书协同动态",
+        "回填 260 实装数量",
+        "260 货好申请验货",
+        "260 缺料预计延期 5 天",
+        "看看 260 批次走到哪个节点了",
         "导出 260 返表",
-        "查看 260 批次明细",
     ],
     FACT_DF: [
-        "看看 261 批次走到哪个节点了",
-        "回填 261 实装数量",
         "看看丹凤本厂的批次",
-        "看看飞书协同动态",
+        "回填 261 实装数量",
+        "261 货好申请验货",
+        "261 缺料预计延期 5 天",
+        "看看 261 批次走到哪个节点了",
         "导出 261 返表",
-        "查看 261 批次明细",
     ],
     BOSS: [
         "今天有什么急事待拍板",
+        "看看今日 7 类超期预警",
+        "输出最终版 PO LIST 全景汇总",
         "看看 75 天备料预测和资金占用",
         "查看全链路控制塔",
         "看看最近订单有什么异常",
-        "查一下印尼产地证核销和缺口",
-        "看看飞书最近推送记录",
     ],
 }
 

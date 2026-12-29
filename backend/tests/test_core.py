@@ -127,7 +127,7 @@ def test_lock_diff(client):
     def act(action, h=None, **kw):
         return client.post(url, headers=h, json=dict(action=action, **kw))
 
-    assert act("lock").status_code == 403
+    assert act("lock", {"X-Role": "doc_he"}).status_code == 403
     assert ok(act("lock", mini))["status"] == "LOCKED"
     assert act("edit", quantities={"1055": 9}).status_code == 423
     wb = openpyxl.Workbook()
@@ -153,7 +153,7 @@ def test_lock_diff(client):
     assert ok(client.get(api + "batches/260"))["lines"][0]["qty"] == 86
     assert act("request").status_code == 422
     assert ok(act("request", evidence="D7-039"))["status"] == "CHANGE_REQUESTED"
-    assert act("unlock").status_code == 403
+    assert act("unlock", {"X-Role": "doc_he"}).status_code == 403
     ok(act("unlock", mini))
     ok(act("edit", quantities={"1055": 84}))
     ok(act("relock", mini))

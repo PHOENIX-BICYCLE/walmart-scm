@@ -1650,6 +1650,58 @@ button {
   border-color: var(--brand);
 }
 
+.pending-file-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  margin-bottom: 6px;
+  background: var(--brand-soft, #eff6ff);
+  border: 1px solid #bfdbfe;
+  border-radius: 10px;
+  font-size: 12.5px;
+  color: #1e40af;
+}
+
+.pending-file-info {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.pending-file-name {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pending-file-tip {
+  color: #3b82f6;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pending-file-remove {
+  border: none;
+  background: rgba(30, 64, 175, 0.08);
+  color: #1e40af;
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.pending-file-remove:hover:not(:disabled) {
+  background: rgba(30, 64, 175, 0.16);
+}
+
 .composer-box {
   background: var(--bg-surface);
   border: 1.5px solid var(--border-strong);
@@ -2816,7 +2868,377 @@ button {
     grid-template-columns: 1fr;
   }
 
-  .header-role-pill {
+  .header-role-pill,
+  .feishu-target-pill {
     display: none;
   }
 }
+
+/* ================= O-AGENT PURE CONVERSATIONAL REFINEMENTS ================= */
+
+.sidebar {
+  width: 278px;
+  min-width: 278px;
+}
+
+.sidebar-footer.sidebar-footer-single {
+  grid-template-columns: 1fr;
+}
+
+.role-duty-card {
+  margin-top: 9px;
+  background: #f8fafd;
+  border: 1px solid #e6ecf5;
+  border-radius: 10px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.role-duty-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.role-duty-icon {
+  margin-top: 2px;
+  flex-shrink: 0;
+  color: var(--brand);
+}
+
+.role-duty-k {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.feishu-target-pill {
+  font-size: 12px;
+  font-weight: 500;
+  color: #0f766e;
+  background: #f0fdfa;
+  border: 1px solid #ccfbf1;
+  padding: 4px 11px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.briefing-hero-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.how-to-chat-strip {
+  margin-top: 12px;
+  padding: 11px 13px;
+  background: #f8fafc;
+  border: 1px solid #e7edf5;
+  border-radius: 11px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.how-to-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.how-to-item strong {
+  color: var(--text-primary);
+}
+
+.how-to-icon {
+  margin-top: 3px;
+  flex-shrink: 0;
+  color: var(--brand);
+}
+
+.scenario-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.scenario-quote {
+  color: var(--brand);
+  font-weight: 700;
+  font-size: 15px;
+  line-height: 1;
+  opacity: 0.7;
+}
+
+.decision-options-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.option-card.is-readonly {
+  cursor: default;
+}
+
+.option-card.is-readonly:hover {
+  border-color: var(--border);
+  background: var(--bg-surface);
+}
+
+.option-card.is-readonly.is-recommended {
+  border-color: #bfdbfe;
+  background: #f8fbff;
+}
+
+.option-chat-tip {
+  padding: 0 16px 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.attachment-downloads {
+  border-top: 1px solid #f0f2f6;
+  background: #f9fbfe;
+  padding: 10px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.attachment-downloads-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.attachment-file-pill {
+  border: 1px solid #c5d9ff;
+  background: #ffffff;
+  color: var(--brand);
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 6px 13px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  box-shadow: var(--shadow-xs);
+  transition: background 0.15s, border-color 0.15s, transform 0.15s;
+}
+
+.attachment-file-pill:hover:not(:disabled) {
+  background: var(--brand-soft);
+  border-color: var(--brand);
+  transform: translateY(-1px);
+}
+
+.attachment-file-pill:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.feishu-receipt-pill.is-static {
+  cursor: default;
+}
+
+.feishu-receipt-pill.is-static:hover {
+  background: #f0fdf4;
+}
+
+.composer-attach-btn {
+  border: 1px solid #d5e2fc;
+  background: #f5f9ff;
+  color: var(--brand);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 6px 11px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.composer-attach-btn:hover:not(:disabled) {
+  background: #e7f0ff;
+  border-color: #b2cbff;
+}
+
+.composer-attach-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+@media (max-width: 820px) {
+  .how-to-chat-strip,
+  .scenario-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ================= LAN MULTI-USER ROLE LOGIN GATE ================= */
+
+.lan-gate-screen {
+  min-height: 100vh;
+  width: 100vw;
+  background: var(--bg-canvas);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.lan-gate-card {
+  width: 100%;
+  max-width: 640px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: var(--shadow-md);
+  padding: 26px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.lan-gate-brand {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+}
+
+.lan-gate-brand h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.lan-gate-brand p {
+  margin: 3px 0 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.lan-role-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+}
+
+.lan-role-tile {
+  border: 1.5px solid var(--border);
+  background: var(--bg-subtle);
+  border-radius: 11px;
+  padding: 9px 11px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  transition: all 0.15s ease;
+}
+
+.lan-role-tile:hover {
+  border-color: #b7d0ff;
+  background: #f8fbff;
+}
+
+.lan-role-tile.is-selected {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  box-shadow: 0 0 0 3px rgba(36, 104, 242, 0.1);
+}
+
+.lan-role-tile-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.lan-role-tile-info strong {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.lan-role-tile-info span {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lan-selected-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  background: #f8fafd;
+  border: 1px solid #e5ecf6;
+  border-radius: 10px;
+  padding: 9px 12px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.lan-selected-hint svg {
+  color: var(--brand);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.lan-selected-hint strong {
+  color: var(--text-primary);
+}
+
+.lan-key-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lan-submit-btn {
+  width: 100%;
+  justify-content: center;
+  padding: 10px 16px;
+  font-size: 14px;
+}
+
+.role-trigger.is-locked {
+  cursor: default;
+}
+
+.role-trigger.is-locked:hover {
+  border-color: var(--border);
+  background: var(--bg-subtle);
+}
+
+.lan-logout-btn {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: 7px;
+  flex-shrink: 0;
+}
+
+.lan-logout-btn:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+@media (max-width: 640px) {
+  .lan-role-grid {
+    grid-template-columns: 1fr;
+  }
+}
+

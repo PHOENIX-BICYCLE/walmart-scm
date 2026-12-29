@@ -38,6 +38,8 @@ if _is_sqlite:
     def _set_sqlite_pragma(dbapi_conn, _connection_record):
         cur = dbapi_conn.cursor()
         cur.execute("PRAGMA journal_mode=WAL;")
+        cur.execute("PRAGMA busy_timeout=30000;")
+        cur.execute("PRAGMA synchronous=NORMAL;")
         cur.execute("PRAGMA foreign_keys=ON;")
         cur.close()
 
@@ -49,6 +51,11 @@ SessionLocal = sessionmaker(
 
 def init_db() -> None:
     from . import models  # noqa: F401
+
+    try:
+        from backend.agent import models as _agent_models  # noqa: F401
+    except ImportError:
+        pass
 
     Base.metadata.create_all(bind=engine)
 

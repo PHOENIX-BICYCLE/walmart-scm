@@ -32,6 +32,7 @@ from backend.core.rbac import get as rbac_get
 from . import cards as C
 from . import intents as NL
 from . import llm_client, store
+from . import o_agent_flows as OA
 from .cards import BOSS, DOC, FACT, MINI, OPS, A, M
 
 FROZEN = ("LOCKED", "CHANGE_REQUESTED", "RELOCKED")
@@ -42,6 +43,7 @@ ACTION_LABELS = {
     "plan": "纳入规划",
     "submit": "提交锁单审批",
     "lock": "审批并锁单",
+    "reject": "驳回退回重调",
     "request": "申请解锁变更",
     "unlock": "授权解锁",
     "relock": "重新锁定",
@@ -57,13 +59,14 @@ ACTION_LABELS = {
 }
 
 STATE_GUIDE = {
-    "DRAFT": "草稿批次尚未纳入规划，请先点击「纳入规划」进入规划中，再提交锁单审批。",
-    "PLANNING": "批次处于规划中，可先算柜，再点击「提交锁单审批」进入待锁单审批。",
-    "MINI_REVIEW": "批次已在待锁单审批阶段，由锁单审批人点击「审批并锁单」；如需调整方案请重新算柜。",
-    "LOCKED": "批次已锁单（生产锁版）：任何数量修改都会被拦截并登记差异。如需变更，请由业务运营/单证发起解锁变更单（需 RevLog 或 D7 编号），再由锁单审批人授权解锁。",
-    "CHANGE_REQUESTED": "变更申请已登记，等待锁单审批人授权解锁（unlock）后才能修改数量。",
-    "UNLOCKED": "批次已解锁，可调整数量（edit）后点击「重新锁定」（relock）。",
+    "DRAFT": "草稿批次可直接算柜或直接说「把批次锁单」（无变更无需拆步提交）；也可说「纳入规划」进入规划中。",
+    "PLANNING": "批次处于规划中，核对算柜数量后可直接说「锁单」（或若有变更待外部确认可先说「提交锁单审批」）。",
+    "MINI_REVIEW": "批次已在待锁单审批阶段，确认无误后可直接说「同意锁单」或「驳回退回重调」。",
+    "LOCKED": "批次已锁单（生产锁版）：任何数量修改都会被拦截并登记差异。如需变更，请先发起解锁变更单（附 RevLog 或 D7 编号），再执行授权解锁。",
+    "CHANGE_REQUESTED": "变更申请已登记，授权解锁（unlock）后即可修改数量。",
+    "UNLOCKED": "批次已解锁，可调整数量（edit）后再执行「重新锁定」（relock）。",
     "RELOCKED": "批次已重新锁定；如需再次变更请重新发起解锁变更单。",
+    "CANCELLED": "批次已取消闭环；如需核对请查看最终版 PO LIST。",
 }
 
 
@@ -148,6 +151,25 @@ def _export_payload(kind: str, batch_id: int | None, fmt: str = "xlsx") -> dict:
     elif kind == "return":
         url = f"/api/core/export/return?batch_id={batch_id}&fmt={fmt}"
         filename = f"return-{batch_id}.{'csv' if fmt == 'csv' else 'xlsx'}"
+    elif kind == "po_list":
+        url = "/api/core/export/po_list?" + (
+            f"batch_id={batch_id}&fmt={fmt}" if batch_id else f"fmt={fmt}"
+        )
+        filename = f"FINAL_PO_LIST_{batch_id or 'ALL'}.{'csv' if fmt == 'csv' else 'xlsx'}"
+    elif kind == "exceptions":
+        url = "/api/core/export/exceptions?" + (
+            f"batch_id={batch_id}&fmt={fmt}" if batch_id else f"fmt={fmt}"
+        )
+        filename = f"EXCEPTION_TRIAGE_LIST_{batch_id or 'LATEST'}.{'csv' if fmt == 'csv' else 'xlsx'}"
+    elif kind == "sample_orders":
+        url = f"/api/core/export/sample_orders?fmt={fmt}"
+        filename = f"1_正常无变更试跑订单_LineLevel_双品类无异常.{'csv' if fmt == 'csv' else 'xlsx'}"
+    elif kind == "change_orders":
+        url = f"/api/core/export/change_orders?fmt={fmt}"
+        filename = f"2_各类订单变更试跑订单_LineLevel_全场景.{'csv' if fmt == 'csv' else 'xlsx'}"
+    elif kind == "silent_diff_orders":
+        url = f"/api/core/export/silent_diff_orders?fmt={fmt}"
+        filename = f"3_客户静默改单比对测试_LineLevel.{'csv' if fmt == 'csv' else 'xlsx'}"
     else:
         url = "/api/core/export/customs?" + (
             f"batch_id={batch_id}&fmt={fmt}" if batch_id else f"fmt={fmt}"
@@ -398,16 +420,18 @@ def next_actions(turn: Turn, b: dict | None) -> list[dict]:
     acts: list[dict] = []
     if st == "DRAFT":
         acts.append(A(f"plan-{bid}", "纳入规划", "primary", "plan", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
+        acts.append(A(f"lock-{bid}", "直接锁单", "secondary", "lock", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
     elif st == "PLANNING":
-        acts.append(A(f"submit-{bid}", "提交锁单审批", "primary", "submit", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
+        acts.append(A(f"lock-{bid}", "审批并锁单", "primary", "lock", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
+        acts.append(A(f"submit-{bid}", "提交锁单审批", "secondary", "submit", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
     elif st == "MINI_REVIEW":
-        acts.append(A(f"lock-{bid}", "审批并锁单", "primary", "lock", {"batch_id": bid, "version": ver}, requires_role=MINI))
+        acts.append(A(f"lock-{bid}", "审批并锁单", "primary", "lock", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
     elif st in ("LOCKED", "RELOCKED"):
         acts.append(A(f"request-{bid}", "申请解锁变更", "primary", "request", {"batch_id": bid, "evidence": ""}, allowed=C.ALLOW_REQUEST, role=role, canonical=OPS))
     elif st == "CHANGE_REQUESTED":
-        acts.append(A(f"unlock-{bid}", "授权解锁", "primary", "unlock", {"batch_id": bid, "version": ver}, requires_role=MINI))
+        acts.append(A(f"unlock-{bid}", "授权解锁", "primary", "unlock", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
     elif st == "UNLOCKED":
-        acts.append(A(f"relock-{bid}", "重新锁定", "primary", "relock", {"batch_id": bid, "version": ver}, requires_role=MINI))
+        acts.append(A(f"relock-{bid}", "重新锁定", "primary", "relock", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
         if role in C.ALLOW_PLAN and b.get("lines"):
             acts.append(A(f"edit-{bid}", "调整数量", "secondary", "edit", {"batch_id": bid, "version": ver, "quantities": {str(x["line_id"]): x["qty"] for x in b["lines"]}}))
     if role in C.ALLOW_SOLVE:
@@ -417,12 +441,12 @@ def next_actions(turn: Turn, b: dict | None) -> list[dict]:
 
 def _next_prompts(role: str, batch_id: int | None, stage: str = "") -> list[str]:
     b = batch_id or 260
-    if role == MINI:
-        return [f"审批并锁单 {b}", "就按第二个方案锁单", f"导出 {b} 返表", f"查看 {b} 控制塔"]
+    if role in (OPS, MINI):
+        return [f"把 {b} 锁单", f"帮 {b} 核销要货单", f"导出 {b} 返表", f"查看 {b} 控制塔"]
     if role in C.ALLOW_SOLVE:
-        return [f"把 {b} 提交锁单审批", "新品延期 5 天拆柜重算", f"导出 {b} 返表", f"查看 {b} 控制塔"]
+        return [f"导出 {b} 返表", "新品延期 5 天拆柜重算", f"查看 {b} 控制塔"]
     if role in FACT:
-        return [f"查看 {b} 批次明细", f"回填 {b} 实装数量", f"导出 {b} 返表", "看看飞书协同动态"]
+        return [f"查看 {b} 批次明细", f"回填 {b} 实装按计划一致", f"{b} 货好申请验货", "看看飞书协同动态"]
     return [f"查看 {b} 控制塔", f"导出 {b} 返表", "看看飞书最近推送记录"]
 
 
@@ -475,7 +499,15 @@ def _no_batch_guidance(turn: Turn, what: str) -> None:
 # ---------------------------------------------------------------------------
 def _permission_hint(action: str | None, intent: str | None) -> str:
     if action in ("lock", "unlock", "relock") or intent in ("lock", "unlock", "relock"):
-        return "锁单、授权解锁与重新锁定仅锁单审批人可执行。"
+        return "锁单、授权解锁与重新锁定仅业务运营与锁单审批人可执行。"
+    if action == "reject" or intent in ("reject", "cancel_po"):
+        return "D7 方案驳回退回与 PO 取消仅锁单审批人与业务运营可执行。"
+    if intent == "po_list":
+        return "最终版客户 PO LIST 仅对内部业务运营、单证（限所属品类）、锁单审批人与管理层开放；工厂端请使用脱敏算柜返表。"
+    if intent == "bv_flow":
+        return "验货与付款各节点按岗位严格分工：工厂报货好、业务运营预约 BV 与发水单催票、单证提 ERP 付款与转水单。"
+    if intent == "revlog_stage":
+        return "Retail Link Revision Log 提交与终审登记仅对业务运营、单证与锁单审批人开放。"
     if action == "inspect" or intent == "inspect":
         return "验货登记与一录联三表仅业务运营可执行。"
     if intent == "forecast":
@@ -487,7 +519,7 @@ def _permission_hint(action: str | None, intent: str | None) -> str:
     if action in ("allocate", "export", "virtual") or intent in ("reverse", "allocate", "rcep", "export"):
         return "单证、核销、报关反查与导出对工厂端不可见；单证角色也只能查看所属品类（自行车单证 BIKE／锂电与禧玛诺单证 EBIKE·配件）。"
     if intent == "solve":
-        return "算柜仅业务运营、单证与锁单审批人可执行；工厂端请使用返表回填与节点查看。"
+        return "算柜仅业务运营、单证与锁单审批人可执行；工厂端请直接上传本厂算柜返表或对话回填实装数量。"
     return "当前角色只能查看和操作自己权限范围内的批次与事件。"
 
 
@@ -758,12 +790,24 @@ def run_briefing(turn: Turn) -> None:
             f"{health_txt}待拍板事项 {len(risks)} 件" + (f"：{risk_summary}" if risk_summary else "") + f"；待锁单审批批次 {len(review)} 个，锁版中 {len(frozen)} 个。"
         )
         if role == OPS:
-            summary += "建议先做 Revision Log 双源比对与订单异常扫描，再为待审批批次算柜并提交锁单审批。"
+            if not batches:
+                summary += "当前测试订单已清空（基础主数据、港口规则、预测单底账与产地证台账已就绪）：请直接拖入沃尔玛 Line Level 订单表开始收单，或点击下方下载标准无异常试跑样表。"
+            else:
+                summary += "建议先做 Revision Log 双源比对与订单异常扫描，再为待审批批次算柜并提交锁单审批。"
         elif role == MINI:
             summary += "请优先拍板下方风险，并对待锁单审批批次执行审批并锁单。"
         else:
             summary += "管理层只读全局与机密摘要，可记录风险拍板，不直接修改生产明细。"
 
+    briefing_actions = (
+        [
+            OA.sample_orders_download_action(role),
+            OA.change_orders_download_action(role),
+            OA.silent_diff_download_action(role),
+        ]
+        if (not batches and role in (OPS, MINI))
+        else []
+    )
     briefing_card = C.card(
         "briefing",
         "今日晨报 · 待拍板事项",
@@ -784,7 +828,7 @@ def run_briefing(turn: Turn) -> None:
                 for i, r in enumerate(risks)
             ],
         ),
-        actions=[],
+        actions=briefing_actions,
     )
     turn.cards.append(briefing_card)
     for i, r in enumerate(risks):
@@ -1015,7 +1059,27 @@ def _revisions_reply(turn: Turn, res: dict, simulated: bool = True) -> None:
 
 def _h_exceptions(turn: Turn, ent: dict) -> None:
     role = turn.role
-    rows = turn.tool("ingestion.exceptions", "订单异常扫描", lambda db: ingestion.exceptions(db, role, 2))
+    raw_txt = str(ent.get("_text") or "")
+    if ent.get("clear_date_scope"):
+        turn.ctx.pop("active_date_scope", None)
+    elif ent.get("date_scope") or ent.get("po") or ent.get("sku"):
+        OA.handle_scoped_exceptions(turn, ent, raw_txt)
+        return
+    elif turn.ctx.get("active_date_scope") and not any(
+        w in raw_txt for w in ("全部", "全局", "所有", "全表", "最近订单")
+    ):
+        OA.handle_scoped_exceptions(turn, {**ent, "date_scope": turn.ctx["active_date_scope"]}, raw_txt)
+        return
+
+    snap_id = _int_or_none(turn.ctx.get("last_snapshot_id"))
+    rows = turn.tool("ingestion.exceptions", "订单异常扫描", lambda db: ingestion.exceptions(db, role, snap_id))
+    date_meta = turn.safe(
+        "po_list.analyze_snapshot_date_scope",
+        "下单日分布统计",
+        lambda db: OA.pl.analyze_snapshot_date_scope(db, role, snapshot_id=snap_id),
+        default=None,
+    )
+    ld = (date_meta or {}).get("latest_date_summary")
     sev = Counter(r["severity"] for r in rows)
     rule = Counter(r["rule"] for r in rows)
     sev_rank = {"BLOCK": 0, "WARN": 1, "INFO": 2}
@@ -1045,16 +1109,24 @@ def _h_exceptions(turn: Turn, ent: dict) -> None:
             for r in top
         ],
     )
-    summary = (
-        f"12.8 客户快照（US-DEC08-2026）共扫描出 {len(rows)} 条异常：BLOCK {sev.get('BLOCK', 0)} 条、WARN {sev.get('WARN', 0)} 条、INFO {sev.get('INFO', 0)} 条；"
-        f"其中静默跳船期（SHIP_DATE_JUMP）{rule.get('SHIP_DATE_JUMP', 0)} 条、数量静默变化（QTY_SILENT_CHANGE）{rule.get('QTY_SILENT_CHANGE', 0)} 条。"
-        f"卡片按级别展示前 {len(top)} 条；可拉取 Revision Log 做双源比对确认已被客户修订覆盖的项，未报备变化（C 级）需人工仲裁。"
+    dim_sku = next((r["sku"] for r in ordered if r["rule"] in ("DIM_ANOMALY", "MASTER_MISSING")), "688933902")
+    latest_tip = (
+        f"\n💡 **按最新下单日过滤提示**：沃尔玛原表为历史累计全表；本表最新 PO Create 日期为 **{ld['po_create_date']}**（{ld['po_count']} 个 PO / {ld['line_count']} 行 / 异常 **{ld['open_exceptions']}** 条），若只想校验最新单，请直接说「只分析 {ld['po_create_date']} 的 PO 异常」。"
+        if ld
+        else ""
     )
+    summary = (
+        f"当前客户全表快照共扫描出 {len(rows)} 条待处理异常：BLOCK {sev.get('BLOCK', 0)} 条、WARN {sev.get('WARN', 0)} 条、INFO {sev.get('INFO', 0)} 条；"
+        f"其中静默跳船期（SHIP_DATE_JUMP）{rule.get('SHIP_DATE_JUMP', 0)} 条、数量静默变化（QTY_SILENT_CHANGE）{rule.get('QTY_SILENT_CHANGE', 0)} 条。\n"
+        "按《手册》规定，**异常单不会卡住其他正常批次**！你可以直接按下方快捷话术分 3 类一键处理：① 生成买手报错邮件并并行放行算柜；② 一句话修正录错的箱规体积；③ 拉取 Revision Log 比对跳船期。"
+        + latest_tip
+    )
+    eff_snap = (date_meta or {}).get("snapshot_id") or snap_id
     card = C.card(
         "table",
-        "订单异常与静默跳船期扫描 · 12.8 快照",
+        "订单异常与静默跳船期扫描",
         summary,
-        badges=["双源异常扫描", "12.8 客户快照", f"{len(rows)} 条", f"BLOCK {sev.get('BLOCK', 0)}"],
+        badges=["双源异常扫描", "异常不卡正常批次", f"{len(rows)} 条待处理", f"BLOCK {sev.get('BLOCK', 0)}"],
         metrics=[
             M("异常总数", len(rows), "条"),
             M("BLOCK 阻断", sev.get("BLOCK", 0), "条", "danger" if sev.get("BLOCK") else "normal"),
@@ -1065,6 +1137,7 @@ def _h_exceptions(turn: Turn, ent: dict) -> None:
         ],
         table_data=tbl,
         actions=[
+            OA.exception_download_action(role, eff_snap),
             A("mail-exc", "拉取邮箱最新 Revision Log", "secondary", "mail", {}, allowed=C.ALLOW_MAIL, role=role, canonical=OPS),
         ],
     )
@@ -1072,12 +1145,26 @@ def _h_exceptions(turn: Turn, ent: dict) -> None:
     turn.drawer = C.detail_drawer("异常明细（前 20 条）", tbl)
     turn.assistant = summary
     turn.tag = C.TAG_A2
-    turn.suggested = ["拉一下邮箱最新的 Revision Log", "今天有什么急事待拍板", "查一下印尼产地证核销和缺口"]
+    turn.suggested = (
+        [f"只分析 {ld['po_create_date']} 的 PO 异常"] if ld else []
+    ) + [
+        "生成买手异常报错邮件并并行放行算柜",
+        f"修正 {dim_sku} 箱规 160x27x87",
+        "拉一下邮箱最新的 Revision Log",
+        "看看所有批次",
+    ]
 
 
 def _detect_kind(content: bytes, filename: str, batch_id=None) -> str:
+    raw = content
+    if filename.lower().endswith(".csv"):
+        conv = OA.csv_bytes_to_xlsx_bytes(content)
+        if conv:
+            raw = conv
+    if OA.parse_factory_return_rows(raw, filename):
+        return "factory_return"
     try:
-        wb = openpyxl.load_workbook(BytesIO(content), data_only=True, read_only=True)
+        wb = openpyxl.load_workbook(BytesIO(raw), data_only=True, read_only=True)
         try:
             names = [s.title.lower() for s in wb.worksheets]
             ws = next((s for s in wb.worksheets if "revision log" in s.title.lower()), wb.active)
@@ -1114,7 +1201,7 @@ def _detect_kind(content: bytes, filename: str, batch_id=None) -> str:
     return "line_level"
 
 
-def _ingest_423_reply(turn: Turn, detail: dict, att: dict | None = None) -> None:
+def _ingest_423_reply(turn: Turn, detail: dict, att: dict | None = None, note_text: str = "") -> None:
     role = turn.role
     locked = [int(x) for x in (detail.get("locked") or [])]
     diff = detail.get("diff") or []
@@ -1208,21 +1295,36 @@ def _ingest_423_reply(turn: Turn, detail: dict, att: dict | None = None) -> None
                 actions=[],
             )
         )
-    exc = detail.get("exceptions") or []
-    if exc:
-        turn.cards.append(
-            C.card(
-                "table",
-                f"新快照异常扫描（{len(exc)} 条，展示前 10 条）",
-                "新 Line Level 快照自身携带的异常提示；已被 Revision Log 确认或仅是 B 级滞后的静默告警不再重复提示。",
-                badges=["新快照异常"],
-                table_data=C.table(
-                    [("po", "PO"), ("sku", "SKU"), ("rule", "规则"), ("severity", "级别"), ("message", "说明"), ("suggestion", "建议")],
-                    [{"po": e["po"], "sku": e["sku"], "rule": e["rule"], "severity": e["severity"], "message": e["message"], "suggestion": e["suggestion"]} for e in exc[:10]],
-                ),
-                actions=[],
-            )
+    snap_423 = _int_or_none(detail.get("snapshot_id"))
+    upload_d_scope = NL.extract_date_scope(note_text)
+    if upload_d_scope:
+        turn.ctx["active_date_scope"] = upload_d_scope
+        d_info = turn.safe(
+            "po_list.analyze_snapshot_date_scope",
+            "按指定下单日期专项校验",
+            lambda db: OA.pl.analyze_snapshot_date_scope(db, turn.role, snapshot_id=snap_423, date_scope=upload_d_scope),
+            default=None,
         )
+        if d_info:
+            sc_card, sc_sum, _sc_tbl, sc_sugg = OA.build_scoped_exception_card(turn.role, snap_423, d_info)
+            turn.cards.append(sc_card)
+            summary = sc_sum + "\n\n（背景存档说明：" + summary + "）"
+    else:
+        exc = detail.get("exceptions") or []
+        if exc:
+            turn.cards.append(
+                C.card(
+                    "table",
+                    f"新快照异常扫描（{len(exc)} 条，展示前 10 条）",
+                    "新 Line Level 快照自身携带的异常提示；已被 Revision Log 确认或仅是 B 级滞后的静默告警不再重复提示。",
+                    badges=["新快照异常"],
+                    table_data=C.table(
+                        [("po", "PO"), ("sku", "SKU"), ("rule", "规则"), ("severity", "级别"), ("message", "说明"), ("suggestion", "建议")],
+                        [{"po": e["po"], "sku": e["sku"], "rule": e["rule"], "severity": e["severity"], "message": e["message"], "suggestion": e["suggestion"]} for e in exc[:10]],
+                    ),
+                    actions=[],
+                )
+            )
 
     turn.drawer = C.detail_drawer("锁版拦截差异明细", diff_tbl)
     turn.assistant = summary
@@ -1238,58 +1340,111 @@ def _ingest_423_reply(turn: Turn, detail: dict, att: dict | None = None) -> None
         ]
 
 
-def _line_level_reply(turn: Turn, res: dict, att: dict | None = None) -> None:
+def _line_level_reply(turn: Turn, res: dict, att: dict | None = None, note_text: str = "") -> None:
     diff = res.get("diff") or []
     counts = res.get("counts") or {}
     order = {"A": 0, "B": 1, "C": 2}
     ordered = sorted(diff, key=lambda d: (order.get(d.get("confidence"), 9), d.get("po") or "", d.get("sku") or ""))
     tbl = _diff_table(ordered, limit=30)
-    summary = (
-        f"新 Line Level 快照 #{res.get('snapshot_id')} 已入库（{res.get('lines')} 行 / {res.get('pos')} 个 PO），与基线快照完成双源比对："
+    snap_new = _int_or_none(res.get("snapshot_id"))
+    upload_d_scope = NL.extract_date_scope(note_text)
+    d_info = turn.safe(
+        "po_list.analyze_snapshot_date_scope",
+        "下单日分层与专项异常校验",
+        lambda db: OA.pl.analyze_snapshot_date_scope(
+            db, turn.role, snapshot_id=snap_new, date_scope=upload_d_scope
+        ),
+        default=None,
+    )
+    ld = (d_info or {}).get("latest_date_summary")
+
+    base_summary = (
+        f"新 Line Level 快照 #{res.get('snapshot_id')} 已入库（全表累计 {res.get('lines')} 行 / {res.get('pos')} 个 PO），与基线快照完成双源比对："
         f"共 {len(diff)} 条差异，其中 A 级（Revision Log 已确认）{counts.get('A', 0)} 条、B 级（Line Level 领先待同步）{counts.get('B', 0)} 条、"
         f"C 级（两源冲突/未报备，需人工仲裁）{counts.get('C', 0)} 条；无锁版冲突，已锁版批次的生产数量未受影响。"
     )
+    if ld and not upload_d_scope:
+        base_summary += (
+            f"\n📌 **最新下单日自动识别（PO Create = {ld['po_create_date']}）**：新单 **{ld['po_count']} 个 PO / {ld['line_count']} 行 / {ld['qty']} 台**，"
+            f"待处理异常 **{ld['open_exceptions']} 条**"
+            + ("（新单全部校验通过 ✅）！" if ld["open_exceptions"] == 0 else "。")
+            + f"若无需看历史旧单，直接说「只分析 {ld['po_create_date']} 的 PO 异常」即可只聚焦该日新单。"
+        )
+
+    metrics = [
+        M("快照行数", res.get("lines"), "行"),
+        M("PO 数", res.get("pos"), "个"),
+        M("A 级确认", counts.get("A", 0), "条", "success"),
+        M("B 级待同步", counts.get("B", 0), "条", "warning"),
+        M("C 级冲突", counts.get("C", 0), "条", "danger" if counts.get("C") else "normal"),
+        M("锁版冲突", 0, "条", "success"),
+    ]
+    badges = ["Line Level 上传", "双源比对", f"快照 #{res.get('snapshot_id')}", f"C 级 {counts.get('C', 0)}"]
+    if ld:
+        badges.append(f"最新日 {ld['po_create_date']} 异常 {ld['open_exceptions']} 条")
+
     card = C.card(
         "diff",
         f"Line Level 新快照 #{res.get('snapshot_id')} · 双源比对完成",
-        summary,
-        badges=["Line Level 上传", "双源比对", f"快照 #{res.get('snapshot_id')}", f"C 级 {counts.get('C', 0)}"],
-        metrics=[
-            M("快照行数", res.get("lines"), "行"),
-            M("PO 数", res.get("pos"), "个"),
-            M("A 级确认", counts.get("A", 0), "条", "success"),
-            M("B 级待同步", counts.get("B", 0), "条", "warning"),
-            M("C 级冲突", counts.get("C", 0), "条", "danger" if counts.get("C") else "normal"),
-            M("锁版冲突", 0, "条", "success"),
-        ],
+        base_summary,
+        badges=badges,
+        metrics=metrics,
         table_data=tbl,
         actions=[A("mail-ll", "拉取邮箱最新 Revision Log", "secondary", "mail", {}, allowed=C.ALLOW_MAIL, role=turn.role, canonical=OPS)],
     )
     turn.cards.append(card)
+    turn.ctx["last_snapshot_id"] = res.get("snapshot_id")
+
+    if upload_d_scope and d_info:
+        turn.ctx["active_date_scope"] = upload_d_scope
+        sc_card, sc_sum, sc_tbl, sc_sugg = OA.build_scoped_exception_card(turn.role, snap_new, d_info)
+        turn.cards.append(sc_card)
+        turn.drawer = C.detail_drawer(f"{d_info['scope_label']} 明细", sc_tbl)
+        turn.assistant = sc_sum + f"\n\n（注：为保证跨周对比完整性，全表 {res.get('lines')} 行底账已同步归档至快照 #{res.get('snapshot_id')}，上方校验仅展示你指定的 {d_info['scope_label']}。）"
+        turn.tag = C.TAG_A2
+        turn.suggested = sc_sugg
+        return
+
+    turn.ctx.pop("active_date_scope", None)
     exc = res.get("exceptions") or []
     if exc:
+        exc_sub = (
+            f"注意：沃尔玛 Line Level 为全历史累计导出表（全表共 {len(exc)} 条历史累计提示"
+            + (
+                f"，其中**最新下单日 {ld['po_create_date']} 的 {ld['po_count']} 个新 PO 为 {ld['open_exceptions']} 条异常**"
+                if ld
+                else ""
+            )
+            + "）。若只需核对某天新下的 PO，直接说「只分析 12月23日 的 PO 异常」即可过滤掉全部历史旧单！"
+        )
         turn.cards.append(
             C.card(
                 "table",
-                f"新快照异常扫描（{len(exc)} 条，展示前 10 条）",
-                "新快照自身的异常提示，按级别排序。",
-                badges=["新快照异常"],
+                f"全表历史累计异常扫描（共 {len(exc)} 条，展示前 10 条）",
+                exc_sub,
+                badges=["全表累计扫描", "可按PO Create日期过滤", "异常不卡正常批次"],
                 table_data=C.table(
                     [("po", "PO"), ("sku", "SKU"), ("rule", "规则"), ("severity", "级别"), ("message", "说明"), ("suggestion", "建议")],
                     [{"po": e["po"], "sku": e["sku"], "rule": e["rule"], "severity": e["severity"], "message": e["message"], "suggestion": e["suggestion"]} for e in exc[:10]],
                 ),
-                actions=[],
+                actions=[OA.exception_download_action(turn.role, snap_new)],
             )
         )
     turn.drawer = C.detail_drawer("Line Level 差异明细", tbl)
-    turn.assistant = summary
+    turn.assistant = base_summary
     turn.tag = C.TAG_A2
-    turn.ctx["last_snapshot_id"] = res.get("snapshot_id")
-    turn.suggested = ["看看最近订单有什么异常和静默跳船期", "拉一下邮箱最新的 Revision Log", "今天有什么急事待拍板"]
+    turn.suggested = (
+        [f"只分析 {ld['po_create_date']} 的 PO 异常"] if ld else []
+    ) + [
+        "怎么处理这些异常",
+        "生成买手异常报错邮件并并行放行算柜",
+        "看看所有批次",
+    ]
 
 
 def run_attachment(turn: Turn, att: dict, text: str) -> None:
     role = turn.role
+    turn.message = text or ""
     content: bytes = att.get("content") or b""
     filename = att.get("filename") or "upload.xlsx"
     attachment_id = att["attachment_id"]
@@ -1302,6 +1457,20 @@ def run_attachment(turn: Turn, att: dict, text: str) -> None:
         batch_id = (att.get("summary") or {}).get("batch_id") or turn.ctx.get("batch_id")
     if not content:
         raise HTTPException(422, "上传文件为空")
+    if filename.lower().endswith(".csv"):
+        conv = OA.csv_bytes_to_xlsx_bytes(content)
+        if conv:
+            content = conv
+
+    ret_rows = OA.parse_factory_return_rows(content, filename)
+    if ret_rows and hint is None:
+        try:
+            if OA.handle_factory_return_upload(turn, ret_rows, filename, batch_id):
+                store.set_attachment_summary(attachment_id, role, kind="factory_return", status="processed", summary={"rows": len(ret_rows), "batch_id": turn.ctx.get("batch_id")})
+                return
+        except HTTPException as e:
+            _explain_error(turn, e, intent="feedback" if role in FACT else "edit")
+            return
 
     kind = att.get("kind") if att.get("kind") not in (None, "", "unknown", "stored") else None
     if hint is not None:
@@ -1310,30 +1479,41 @@ def run_attachment(turn: Turn, att: dict, text: str) -> None:
         kind = _detect_kind(content, filename, batch_id if ("po" in (text or "").lower() or "po list" in (text or "").lower() or hint is not None) else None)
         store.set_attachment_summary(attachment_id, role, kind=kind)
 
+    if kind == "factory_return" and ret_rows:
+        try:
+            if OA.handle_factory_return_upload(turn, ret_rows, filename, batch_id):
+                store.set_attachment_summary(attachment_id, role, kind="factory_return", status="processed", summary={"rows": len(ret_rows), "batch_id": turn.ctx.get("batch_id")})
+                return
+        except HTTPException as e:
+            _explain_error(turn, e, intent="feedback" if role in FACT else "edit")
+            return
+
     if kind == "po_list":
         if batch_id is None:
+            turn.ctx["pending_po_list_att"] = attachment_id
             summary = (
-                f"已识别「{filename}」为 PO List（列：po / sku / qty），但还缺少目标批次：请上传时带上 batch_id，"
-                "或直接说「上传 PO List 拆柜重核销 260」。"
+                f"已识别「{filename}」为 PO List（列：po / sku / qty），请确认要核销的目标批次号："
+                "直接对我说一句「帮 260 核销刚才这张表」（或「帮我 260 核销要货单」）即可完成核销。"
             )
             turn.cards.append(
                 C.error_card(
                     "PO List 需要指定批次",
                     summary,
-                    badges=["PO List", "缺少批次", "拆柜重核销"],
+                    badges=["PO List", "缺少批次", "对话回复批次号即可"],
                     metrics=[M("文件", filename), M("大小", att.get("size", len(content)), "字节")],
                     actions=[],
                 )
             )
             turn.assistant = summary
             turn.tag = C.TAG_A2
-            turn.suggested = ["帮我 260 核销要货单", "导出 260 报关清单", "查一下印尼产地证核销和缺口"]
+            turn.suggested = ["帮 260 核销刚才这张表", "帮我 260 核销要货单", "查一下印尼产地证核销和缺口"]
             return
         try:
             res = turn.tool("writeoff.upload_list", "PO List 拆柜重核销", lambda db: writeoff.upload_list(db, role, batch_id, content))
         except HTTPException as e:
             _explain_error(turn, e, intent="allocate")
             return
+        turn.ctx.pop("pending_po_list_att", None)
         store.set_attachment_summary(attachment_id, role, kind="po_list", status="processed", summary={"batch_id": batch_id, "run": res.get("run"), "physical": res.get("physical"), "gap": res.get("gap")})
         _writeoff_reply(turn, batch_id, res, source=f"PO List 上传（{filename}）")
         return
@@ -1345,7 +1525,7 @@ def run_attachment(turn: Turn, att: dict, text: str) -> None:
         if e.status_code == 423 and isinstance(e.detail, dict):
             detail = e.detail
             store.set_attachment_summary(attachment_id, role, kind=detail.get("kind", "line_level"), status="blocked_423", summary={"snapshot_id": detail.get("snapshot_id"), "locked": detail.get("locked"), "counts": detail.get("counts")})
-            _ingest_423_reply(turn, detail, att)
+            _ingest_423_reply(turn, detail, att, note_text=text or "")
             return
         # Fall back: maybe it is a PO List uploaded without a batch hint.
         if e.status_code == 422 and batch_id is not None and _detect_kind(content, filename, None) == "po_list":
@@ -1364,7 +1544,7 @@ def run_attachment(turn: Turn, att: dict, text: str) -> None:
         _revisions_reply(turn, res, simulated=False)
         return
     store.set_attachment_summary(attachment_id, role, kind="line_level", status="processed", summary={"snapshot_id": res.get("snapshot_id"), "counts": res.get("counts")})
-    _line_level_reply(turn, res, att)
+    _line_level_reply(turn, res, att, note_text=text or "")
 
 
 # ---------------------------------------------------------------------------
@@ -1512,19 +1692,21 @@ def _packing_reply(turn: Turn, res: dict, params: dict) -> None:
     actions: list[dict] = []
     rec_strategy = rec["strategy"]
     if st == "DRAFT":
-        actions.append(A(f"submit-{bid}", "提交锁单审批", "primary", "submit", {"batch_id": bid, "version": ver, "plan_id": rec["plan_id"], "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
+        actions.append(A(f"lock-{bid}", "审批并锁单", "primary", "lock", lock_payload(rec_strategy), allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
+        actions.append(A(f"submit-{bid}", "提交锁单审批", "secondary", "submit", {"batch_id": bid, "version": ver, "plan_id": rec["plan_id"], "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
         actions.append(A(f"plan-{bid}", "纳入规划", "secondary", "plan", {"batch_id": bid, "version": ver, "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
     elif st == "PLANNING":
-        actions.append(A(f"submit-{bid}", "提交锁单审批", "primary", "submit", {"batch_id": bid, "version": ver, "plan_id": rec["plan_id"], "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
+        actions.append(A(f"lock-{bid}", "审批并锁单", "primary", "lock", lock_payload(rec_strategy), allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
+        actions.append(A(f"submit-{bid}", "提交锁单审批", "secondary", "submit", {"batch_id": bid, "version": ver, "plan_id": rec["plan_id"], "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
     elif st == "MINI_REVIEW":
-        actions.append(A(f"lock-{bid}", "审批并锁单", "primary", "lock", lock_payload(rec_strategy), requires_role=MINI))
+        actions.append(A(f"lock-{bid}", "审批并锁单", "primary", "lock", lock_payload(rec_strategy), allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
         actions.append(A(f"submit-{bid}", "提交锁单审批", "secondary", "submit", {"batch_id": bid, "version": ver, "plan_id": rec["plan_id"], "option_id": rec_strategy}, allowed=C.ALLOW_PLAN, role=role, canonical=OPS))
     elif st in ("LOCKED", "RELOCKED"):
         actions.append(A(f"request-{bid}", "申请解锁变更", "primary", "request", {"batch_id": bid, "evidence": ""}, allowed=C.ALLOW_REQUEST, role=role, canonical=OPS))
     elif st == "CHANGE_REQUESTED":
-        actions.append(A(f"unlock-{bid}", "授权解锁", "primary", "unlock", {"batch_id": bid, "version": ver}, requires_role=MINI))
+        actions.append(A(f"unlock-{bid}", "授权解锁", "primary", "unlock", {"batch_id": bid, "version": ver}, allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
     elif st == "UNLOCKED":
-        actions.append(A(f"relock-{bid}", "重新锁定", "primary", "relock", lock_payload(rec_strategy), requires_role=MINI))
+        actions.append(A(f"relock-{bid}", "重新锁定", "primary", "relock", lock_payload(rec_strategy), allowed=C.ALLOW_LOCK, role=role, canonical=OPS))
     actions.append(act_export(turn, "return", bid, label="导出返表"))
     if role in C.ALLOW_SOLVE:
         actions.append(act_solve(turn, bid, "refit", delay_days=5, label="延期 5 天拆柜重算"))
@@ -1554,7 +1736,7 @@ def _packing_reply(turn: Turn, res: dict, params: dict) -> None:
             for i, o in enumerate(options)
         )
         + f"。推荐「{rec.get('label')}」（{rec['unit_count']} 柜，计划 {rec['total_qty_plan']} 件）。"
-        "可点击卡片按钮提交审批/锁单/导出返表，也可以说「就按第一个方案锁单」或「按最小改动锁单」。"
+        "核对无误后可直接说「按最小改动锁单」或「就按第一个方案锁单」，也可导出返表发工厂确认。"
     )
     turn.tag = C.TAG_A2
     turn.ctx["batch_id"] = bid
@@ -1569,10 +1751,10 @@ def _packing_reply(turn: Turn, res: dict, params: dict) -> None:
         "delay_days": params.get("delay_days", 0),
         "port_fee": params.get("port_fee", 0),
     }
-    if role == MINI:
-        turn.suggested = [f"审批并锁单 {bid}", "就按第一个方案锁单", f"导出 {bid} 返表", f"查看 {bid} 控制塔"]
+    if role in (OPS, MINI):
+        turn.suggested = [f"按最小改动锁单 {bid}", "就按第一个方案锁单", f"导出 {bid} 返表", f"查看 {bid} 控制塔"]
     elif role in C.ALLOW_SOLVE:
-        turn.suggested = [f"把 {bid} 提交锁单审批", "新品延期 5 天拆柜重算", f"导出 {bid} 返表", f"查看 {bid} 控制塔"]
+        turn.suggested = [f"导出 {bid} 返表", "新品延期 5 天拆柜重算", f"查看 {bid} 控制塔"]
     else:
         turn.suggested = [f"查看 {bid} 控制塔", f"导出 {bid} 返表"]
 
@@ -1673,10 +1855,19 @@ def _do_lock(turn: Turn, payload: dict, action: str = "lock") -> None:
             opt = str(option_id)
             if opt not in STRATEGIES:
                 raise HTTPException(422, "未知排柜策略")
-            for p in db.query(Plan).filter_by(batch_id=batch_id).order_by(Plan.id.desc()).limit(60):
+            cur_sig = [[int(x["line_id"]), int(x["qty"])] for x in b.lines]
+            recent = db.query(Plan).filter_by(batch_id=batch_id).order_by(Plan.id.desc()).limit(60).all()
+            seen_mut = False
+            for p in recent:
                 d = p.data or {}
+                if d.get("action") in ("edit", "lock", "relock", "unlock", "cancel_po"):
+                    seen_mut = True
                 sol = d.get("solution")
-                if sol and d.get("version") == b.version and sol.get("strategy") == opt:
+                if (
+                    sol
+                    and sol.get("strategy") == opt
+                    and (d.get("version") == b.version or (d.get("lines_sig") == cur_sig and not seen_mut))
+                ):
                     chosen = p.id
                     break
             if chosen is None:
@@ -1757,12 +1948,12 @@ def _do_transition(turn: Turn, payload: dict, action: str) -> None:
 
 
 _TRANSITION_TEXT = {
-    "plan": ("纳入规划", "已将批次 {bid} 纳入规划（PLANNING，v{ver}，{qty} 件）。下一步可算柜并提交锁单审批。", "PLANNING"),
-    "submit": ("提交锁单审批", "批次 {bid} 已提交锁单审批（v{ver}，{qty} 件）。等待锁单审批人审批并锁单。", "MINI_REVIEW"),
-    "lock": ("审批并锁单", "批次 {bid} 已由锁单审批人审批并锁单（LOCKED，v{ver}，{qty} 件）。生产数量已锁定：后续客户变更只登记差异，不会覆盖生产数。", "LOCKED"),
+    "plan": ("纳入规划", "已将批次 {bid} 纳入规划（PLANNING，v{ver}，{qty} 件）。下一步可算柜或直接锁单。", "PLANNING"),
+    "submit": ("提交锁单审批", "批次 {bid} 已进入待锁单审批（v{ver}，{qty} 件）。确认无误后可直接说「锁单 {bid}」。", "MINI_REVIEW"),
+    "lock": ("审批并锁单", "批次 {bid} 已确认锁单（LOCKED，v{ver}，{qty} 件）。生产数量已锁定：后续客户变更只登记差异，不会覆盖生产数。", "LOCKED"),
     "relock": ("重新锁定", "批次 {bid} 已重新锁定（RELOCKED，v{ver}，{qty} 件）。生产数量以本次锁定为准。", "RELOCKED"),
-    "request": ("变更申请", "批次 {bid} 已登记变更解锁申请（CHANGE_REQUESTED，v{ver}，依据 {evidence}）。等待锁单审批人授权解锁；申请期间生产数量仍保持锁定。", "CHANGE_REQUESTED"),
-    "unlock": ("授权解锁", "批次 {bid} 已由锁单审批人授权解锁（UNLOCKED，v{ver}）。现在可调整数量（edit），改完请重新锁单（relock）。", "UNLOCKED"),
+    "request": ("变更申请", "批次 {bid} 已登记变更解锁申请（CHANGE_REQUESTED，v{ver}，依据 {evidence}）。核验无误后可授权解锁；申请期间生产数量仍保持锁定。", "CHANGE_REQUESTED"),
+    "unlock": ("授权解锁", "批次 {bid} 已授权解锁（UNLOCKED，v{ver}）。现在可调整数量（edit），改完请重新锁单（relock）。", "UNLOCKED"),
     "edit": ("数量调整", "批次 {bid} 生产数量已调整（{qty} 件，v{ver}），已写入变更留痕。", ""),
     "feedback": ("工厂实装回填", "工厂实装数量已回填登记（v{ver}）。回填仅用于实装对照，不改变生产锁版数量。", ""),
 }
@@ -2218,6 +2409,13 @@ def _h_allocate(turn: Turn, ent: dict, text: str) -> None:
         _no_batch_guidance(turn, "要货单核销")
         return
     turn.ctx["batch_id"] = batch_id
+    pending_att_id = turn.ctx.get("pending_po_list_att")
+    if pending_att_id and any(w in text for w in ("刚才", "这张表", "刚传", "该表")):
+        att = store.get_attachment(turn.role, str(pending_att_id))
+        if att and att.get("content"):
+            att["batch_id_hint"] = batch_id
+            run_attachment(turn, att, text)
+            return
     low = text.lower()
     if any(w in low for w in ("上传", "拖拽", "附件", "po list", "excel", "xlsx", "文件", "清单")) and ("上传" in text or "拖拽" in text or "附件" in text or "po list" in low):
         b = turn.fresh_batch(batch_id)
@@ -2705,8 +2903,8 @@ def _h_batch(turn: Turn, ent: dict) -> None:
 def _do_export(turn: Turn, payload: dict) -> None:
     role = turn.role
     kind = payload.get("kind") or payload.get("export_kind") or "return"
-    if kind not in ("d7", "customs", "return"):
-        raise HTTPException(422, "未知导出类型，仅支持 d7 / customs / return")
+    if kind not in ("d7", "customs", "return", "po_list", "exceptions", "sample_orders", "change_orders", "silent_diff_orders"):
+        raise HTTPException(422, "未知导出类型")
     fmt = payload.get("fmt") or "xlsx"
     if fmt not in ("xlsx", "csv"):
         raise HTTPException(422, "导出格式仅支持 xlsx / csv")
@@ -2735,6 +2933,35 @@ def _do_export(turn: Turn, payload: dict) -> None:
         summary = f"批次 {batch_id} 工厂返表（{fmt.upper()}，{size_kb} KB）已生成，含 PO / SKU / 计划数量 / 体积 / 工厂实装回填对照。点击下方按钮以带 X-Role 的同源请求下载。"
         badges = ["工厂返表", fmt.upper(), f"批次 {batch_id}", "带角色头下载"]
         btn = "下载工厂返表"
+    elif kind == "po_list":
+        scope = f"批次 {batch_id}" if batch_id else "全部可见批次"
+        title = f"最终版 PO LIST 已生成 · {scope}"
+        summary = (
+            f"最终版 PO LIST（{fmt.upper()}，{size_kb} KB，范围：{scope}）已汇总收单校验、算柜返表、D7/RevLog 双阶状态、"
+            "预测要货单核销、BV 验货水单与产地证状态并剔除全部敏感单价，可直接对接飞书看板。"
+        )
+        badges = ["最终版 PO LIST", fmt.upper(), "飞书看板标准表", "无单价脱敏"]
+        btn = "下载最终版 PO LIST"
+    elif kind == "exceptions":
+        title = "订单异常分流与买手报错单已生成"
+        summary = f"异常分流与买手报错单（{fmt.upper()}，{size_kb} KB）已按最新快照生成，含异常分类、手册处置建议与可直接复制发给沃尔玛买手的英文报错说明。"
+        badges = ["异常报错单", fmt.upper(), "含买手英文话术"]
+        btn = "下载异常分流与买手报错单"
+    elif kind == "sample_orders":
+        title = "① 正常无变更试跑订单样表（Line Level）已生成"
+        summary = f"已从真实车型主数据提取双品类零异常试跑订单（1 单丹凤自行车 PO 0112832593 共 317 台=1×40HQ + 1 单悦驰锂电 PO 0110672516 共 243 台=1×40HQ，{size_kb} KB），下载后直接拖回对话框即可开始全角色正常流程。"
+        badges = ["试跑样表①", "双品类零异常", "原单整柜不改数"]
+        btn = "下载①《正常无变更试跑订单 Line Level (.xlsx)》"
+    elif kind == "change_orders":
+        title = "② 各类订单变更试跑订单样表（Line Level）已生成"
+        summary = f"已生成覆盖全部订单变更与反向异常场景的试跑订单表（{size_kb} KB）：在保留正常批次 #1、#2 不变的同时，新增 #3（算柜调数+D7驳回+RevLog双阶+423解锁重锁）、#4（工厂缺料+单证查船期+OTIF五步+确认延期改船期）、#5（买手下错旧CN号报错并行算柜）、#6（双PO拼柜取消其一冲回核销并重算柜）。"
+        badges = ["试跑样表②", "覆盖全变更场景", "不破坏#1/#2正常单"]
+        btn = "下载②《各类订单变更试跑订单 Line Level (.xlsx)》"
+    elif kind == "silent_diff_orders":
+        title = "③ 客户静默改单 423 比对测试表（Line Level）已生成"
+        summary = f"已生成模拟沃尔玛未发通知静默修改已锁单批次 #2 数量与船期的测试表（{size_kb} KB），拖入后可直观验证 423 生产锁版拦截与 C 级静默变更提醒。"
+        badges = ["试跑样表③", "423锁版防偷改", "双源比对测试"]
+        btn = "下载③《客户静默改单423比对测试表 (.xlsx)》"
     else:
         scope = f"批次 {batch_id}" if batch_id else "全部可见批次"
         title = f"报关清单已生成 · {scope}"
@@ -2751,12 +2978,22 @@ def _do_export(turn: Turn, payload: dict) -> None:
             {"item": "kind", "value": kind},
         ],
     )
+    export_kind_labels = {
+        "d7": "D7 修订表",
+        "return": "工厂返表",
+        "customs": "报关清单",
+        "po_list": "最终版 PO LIST",
+        "exceptions": "异常分流与买手报错单",
+        "sample_orders": "正常流程试跑样表①",
+        "change_orders": "各类订单变更试跑样表②",
+        "silent_diff_orders": "静默改单423测试样表③",
+    }
     card = C.card(
         "receipt",
         title,
         summary,
         badges=badges,
-        metrics=[M("文件大小", size_kb, "KB"), M("格式", fmt.upper()), M("批次", batch_id or "全部"), M("导出类型", {"d7": "D7 修订表", "return": "工厂返表", "customs": "报关清单"}[kind])],
+        metrics=[M("文件大小", size_kb, "KB"), M("格式", fmt.upper()), M("批次", batch_id or "全部"), M("导出类型", export_kind_labels[kind])],
         table_data=detail_tbl,
         actions=[dl],
     )
@@ -2764,14 +3001,24 @@ def _do_export(turn: Turn, payload: dict) -> None:
     turn.drawer = C.detail_drawer(title, detail_tbl)
     turn.assistant = summary
     turn.tag = C.TAG_A2
-    if batch_id:
+    non_batch_kinds = ("exceptions", "sample_orders", "change_orders", "silent_diff_orders")
+    if batch_id and kind not in non_batch_kinds:
         turn.ctx["batch_id"] = batch_id
-    turn.suggested = _next_prompts(role, batch_id) if batch_id else C.suggested_for(role)[:4]
+    turn.suggested = _next_prompts(role, batch_id) if (batch_id and kind not in non_batch_kinds) else C.suggested_for(role)[:4]
 
 
 def _h_export(turn: Turn, ent: dict, forced_kind: str | None) -> None:
     text = ent.get("_text") or ""
     kind = forced_kind or NL.extract_export_kind(text)
+    if kind == "po_list":
+        OA.handle_po_list(turn, ent, text)
+        return
+    if kind in ("sample_orders", "change_orders", "silent_diff_orders"):
+        _do_export(turn, {"kind": kind, "batch_id": None, "fmt": "xlsx"})
+        return
+    if kind == "exceptions":
+        _do_export(turn, {"kind": "exceptions", "batch_id": _int_or_none(turn.ctx.get("last_snapshot_id")), "fmt": "xlsx"})
+        return
     batch_id = _int_or_none(ent.get("batch_id")) or (
         _int_or_none((ent.get("missing_batches") or [None])[0])
     )
@@ -2822,14 +3069,14 @@ def _h_state(turn: Turn, ent: dict, intent: str, text: str) -> None:
         _do_transition(turn, {"batch_id": batch_id, "evidence": ev}, "request")
         return
     if intent == "edit":
-        q = _filter_quantities(turn, batch_id, ent.get("quantities") or {})
+        q = _resolve_quantities(turn, batch_id, ent, text, intent="edit")
         if not q:
             _edit_guidance(turn, batch_id)
             return
         _do_transition(turn, {"batch_id": batch_id, "quantities": q}, "edit")
         return
     if intent == "feedback":
-        q = _filter_quantities(turn, batch_id, ent.get("quantities") or {})
+        q = _resolve_quantities(turn, batch_id, ent, text, intent="feedback")
         if not q:
             _feedback_guidance(turn, batch_id)
             return
@@ -2848,28 +3095,60 @@ def _filter_quantities(turn: Turn, batch_id: int, q: dict) -> dict[str, int]:
     return {str(k): v for k, v in q.items() if str(k) in ids}
 
 
+def _resolve_quantities(turn: Turn, batch_id: int, ent: dict, text: str, *, intent: str) -> dict[str, int]:
+    """Resolve line_id->qty from explicit line_ids, 9-digit Item NBR (SKU), or '全部按原数回填'."""
+    q = _filter_quantities(turn, batch_id, ent.get("quantities") or {})
+    if q:
+        return q
+    sku_q = ent.get("sku_quantities") or {}
+    wants_all_plan = intent == "feedback" and any(
+        w in text for w in ("全部按", "按原数", "按计划", "完全一致", "原数量", "无差异", "按原单", "原单一致", "不变", "无变动")
+    )
+    if not sku_q and not wants_all_plan:
+        return {}
+    b = turn.safe("batch_lock.batches", "按车型匹配批次行", lambda db: batch_lock.batches(db, turn.role, batch_id), default=None)
+    if not b:
+        return {}
+    lines = b.get("lines") or []
+    if sku_q:
+        po_filter = str(ent.get("po") or "")
+        mapped: dict[str, int] = {}
+        for sku, qty in sku_q.items():
+            cands = [ln for ln in lines if str(ln.get("sku")) == str(sku)]
+            if po_filter:
+                po_cands = [ln for ln in cands if str(ln.get("po")) == po_filter]
+                if po_cands:
+                    cands = po_cands
+            for ln in cands:
+                mapped[str(ln["line_id"])] = int(qty)
+        if mapped:
+            return mapped
+    if wants_all_plan:
+        return {str(ln["line_id"]): int(ln["qty"]) for ln in lines}
+    return {}
+
+
 def _h_unknown(turn: Turn, ent: dict, text: str) -> None:
     role = turn.role
     turn.tag = C.TAG_BOTH
     prompts = C.suggested_for(role)
     summary = (
-        "我是凤凰国际北美沃尔玛供应链双 Agent 助手：Agent 1 负责 75 天备料预测与资金（机密域），Agent 2 负责收单异常、Revision Log 双源比对、"
-        "分品类算柜/拆柜重算、批次锁版状态机、验货一录联三表、要货单核销与印尼 RCEP 产地证、全链路控制塔与 D7 导出。"
-        "可以直接说人话，例如「算一下 260 悦驰的柜子」「把 260 申请解锁，依据 RevLog:20261211-01」；也可以拖拽上传 Line Level / Revision Log / PO List。"
+        "我是凤凰国际沃尔玛订单智能体（O-Agent）：不用找菜单和复杂按钮，你只需要按当前角色**直接发送表单（Excel / CSV）或直接用大白话吩咐我**。"
+        "我覆盖收单异常校验、算柜/返表自动识别、D7 与系统 Revision Log 双阶跟进、预测要货单核销、BV 验货与水单双轨流转、"
+        "反向流程（D7驳回重调 / PO取消联动 / OTIF保交期五步法）以及最终版 PO LIST 对接飞书看板。"
     )
     turn.cards.append(
         C.card(
             "receipt",
             "我可以帮你做什么",
             summary,
-            badges=["使用引导", C.ROLE_LABEL[role]],
-            metrics=[M("当前角色", C.ROLE_LABEL[role]), M("可用建议", len(prompts), "条")],
+            badges=["O-Agent 对话指引", C.ROLE_LABEL[role]],
+            metrics=[M("当前角色", C.ROLE_LABEL[role]), M("可直接对我说", len(prompts), "条")],
             actions=[],
         )
     )
     turn.assistant = (
-        "我暂时没听懂这句话。你可以直接说业务动作，例如「帮我算一下 260 悦驰的柜子」「看看 260 现在走到哪个节点了」「导出 D7」；"
-        "下方建议问题也可以一键继续。"
+        "我暂时没听懂这句话。你可以直接拖入表单，或直接说业务动作，例如「看看今日 7 类超期预警」「算一下 260 悦驰的柜子」「输出最终版 PO LIST 对接飞书」。"
     )
     turn.suggested = prompts
 
@@ -2916,6 +3195,24 @@ def _llm_polish(turn: Turn, cfg: dict, intent: str) -> None:
 def _dispatch_chat(turn: Turn, intent: str, ent: dict, text: str) -> None:
     if intent == "briefing":
         run_briefing(turn)
+    elif intent == "reset_test_data":
+        OA.handle_reset_test_data(turn)
+    elif intent == "sla_warnings":
+        OA.handle_sla_warnings(turn, ent)
+    elif intent == "po_list":
+        OA.handle_po_list(turn, ent, text)
+    elif intent == "reject":
+        OA.handle_reject(turn, ent, text, _no_batch_guidance)
+    elif intent == "revlog_stage":
+        OA.handle_revlog_stage(turn, ent, text, _no_batch_guidance)
+    elif intent == "bv_flow":
+        OA.handle_bv_flow(turn, ent, text, _no_batch_guidance)
+    elif intent == "cancel_po":
+        OA.handle_cancel_po(turn, ent, text, _no_batch_guidance)
+    elif intent == "otif_delay":
+        OA.handle_otif_delay(turn, ent, text, _no_batch_guidance)
+    elif intent == "resolve_exc":
+        OA.handle_resolve_exceptions(turn, ent, text)
     elif intent == "risk":
         _h_risk(turn, ent, text)
     elif intent == "revisions_mail":
@@ -2961,7 +3258,7 @@ def run_chat(role: str, ctx: dict | None, message: str, *, attachment: dict | No
             t.cards.append(
                 C.error_card(
                     "请输入你想处理的事项",
-                    "可以试试问「今天有什么急事待拍板」「帮我算一下 260 悦驰的柜子」「导出 260 的 D7」，或直接拖拽上传 Line Level / Revision Log / PO List。",
+                    "可以试试问「今天有什么急事待拍板」「帮我算一下 260 悦驰的柜子」「输出最终版 PO LIST 对接飞书」，或直接拖拽上传 Line Level / Revision Log / 工厂算柜返表 / PO List。",
                     badges=["空消息"],
                     actions=[],
                 )
@@ -3046,6 +3343,7 @@ def _act_virtual(turn: Turn, payload: dict) -> None:
 ACTION_HANDLERS = {
     "plan": lambda t, p: _do_transition(t, p, "plan"),
     "submit": _do_submit,
+    "reject": lambda t, p: OA.handle_reject(t, {"batch_id": _int_or_none(p.get("batch_id"))}, str(p.get("reason") or ""), _no_batch_guidance),
     "lock": lambda t, p: _do_lock(t, p, "lock"),
     "request": lambda t, p: _do_transition(t, p, "request"),
     "unlock": lambda t, p: _do_transition(t, p, "unlock"),
@@ -3160,7 +3458,16 @@ def briefing(role: str) -> dict:
     return r
 
 
-_PERSIST_KEYS = ("batch_id", "last_packing", "last_revision", "last_conflict", "last_risk_id", "last_snapshot_id")
+_PERSIST_KEYS = (
+    "batch_id",
+    "last_packing",
+    "last_revision",
+    "last_conflict",
+    "last_risk_id",
+    "last_snapshot_id",
+    "pending_po_list_att",
+    "active_date_scope",
+)
 
 
 def _persist_ctx(ctx: dict) -> dict:

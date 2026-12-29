@@ -59,9 +59,15 @@ def group(db, snapshot, initial=False):
         )
     known = {(x["po"], x["sku"]) for b in db.query(Batch) for x in b.lines}
     for key, lines in groups.items():
-        if db.query(Batch).filter_by(key=key).first() or any(
-            (x["po"], x["sku"]) in known for x in lines
-        ):
+        existing = db.query(Batch).filter_by(key=key).first()
+        if existing:
+            new_lines = [x for x in lines if (x["po"], x["sku"]) not in known]
+            if new_lines and existing.status == "DRAFT":
+                existing.lines = list(existing.lines) + new_lines
+                for nl in new_lines:
+                    known.add((nl["po"], nl["sku"]))
+            continue
+        if any((x["po"], x["sku"]) in known for x in lines):
             continue
         b = Batch(
             key=key,
@@ -92,11 +98,11 @@ def transition(
     rules = {
         "plan": (["DRAFT"], "PLANNING", [OPS, MINI]),
         "submit": (["PLANNING"], "MINI_REVIEW", [OPS, MINI]),
-        "lock": (["MINI_REVIEW"], "LOCKED", [MINI]),
+        "lock": (["DRAFT", "PLANNING", "MINI_REVIEW"], "LOCKED", [OPS, MINI]),
         "request": (["LOCKED", "RELOCKED"], "CHANGE_REQUESTED", [OPS, *DOC]),
-        "unlock": (["CHANGE_REQUESTED"], "UNLOCKED", [MINI]),
-        "relock": (["UNLOCKED"], "RELOCKED", [MINI]),
-        "edit": (["DRAFT", "PLANNING", "UNLOCKED"], b.status, [OPS, MINI]),
+        "unlock": (["CHANGE_REQUESTED"], "UNLOCKED", [OPS, MINI]),
+        "relock": (["UNLOCKED"], "RELOCKED", [OPS, MINI]),
+        "edit": (["DRAFT", "PLANNING", "UNLOCKED"], b.status, [OPS, MINI, *FACT]),
         "feedback": (list(FROZEN), b.status, FACT),
     }
     if action not in rules:
@@ -138,12 +144,24 @@ def transition(
     packing = None
     if plan_id is not None:
         plan = db.get(Plan, plan_id)
+        cur_sig = [[int(x["line_id"]), int(x["qty"])] for x in before]
+        intervening_mut = (
+            plan is not None
+            and any(
+                (p.data or {}).get("action") in ("edit", "lock", "relock", "unlock", "cancel_po")
+                for p in db.query(Plan).filter(Plan.batch_id == b.id, Plan.id > plan.id)
+            )
+        )
+        version_ok = plan is not None and (
+            plan.data.get("version") == b.version
+            or (plan.data.get("lines_sig") == cur_sig and not intervening_mut)
+        )
         if (
             action not in ("lock", "relock")
             or not plan
             or "solution" not in plan.data
             or plan.batch_id != b.id
-            or plan.data.get("version") != b.version
+            or not version_ok
         ):
             raise HTTPException(409, "排柜方案已失效")
         packing = plan.data["solution"]

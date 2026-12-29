@@ -1,11 +1,13 @@
+import os
 from contextlib import asynccontextmanager
 from importlib.util import find_spec
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.orm.exc import StaleDataError
 
+from backend.core import lan_auth
 from backend.core.db import SessionLocal
 from backend.core.models import Batch, OrderSnapshot
 from backend.core.router import router
@@ -15,10 +17,15 @@ from backend.core.seed_loader import run_seed
 @asynccontextmanager
 async def lifespan(app):
     run_seed()
+    if lan_auth.is_lan_auth_enabled():
+        lan_auth.ensure_role_codes()
+        if not os.environ.get("PHOENIX_LAN_CODES_PATH"):
+            lan_auth.write_lan_handout()
     yield
 
 
-app = FastAPI(title="凤凰国际供应链 v3", lifespan=lifespan)
+app = FastAPI(title="凤凰国际 O-Agent 沃尔玛订单智能体", lifespan=lifespan)
+app.include_router(lan_auth.router, prefix="/api/auth")
 app.include_router(router, prefix="/api/core")
 modules = ["core"]
 if find_spec("backend.agent") and find_spec("backend.agent.router"):
@@ -26,6 +33,24 @@ if find_spec("backend.agent") and find_spec("backend.agent.router"):
 
     app.include_router(agent_router, prefix="/api/agent")
     modules.append("agent")
+
+
+@app.middleware("http")
+async def enforce_lan_role_key(request: Request, call_next):
+    path = request.url.path
+    if lan_auth.is_lan_auth_enabled() and (
+        path.startswith("/api/core") or path.startswith("/api/agent")
+    ):
+        role = request.headers.get("x-role") or request.query_params.get("role")
+        key = request.headers.get("x-role-key")
+        if not lan_auth.verify_role_key(role, key):
+            return JSONResponse(
+                {
+                    "detail": "内网多用户权限保护已开启：请输入当前岗位的专属 6 位口令后再访问（严禁跨岗位越权访问）"
+                },
+                status_code=401,
+            )
+    return await call_next(request)
 
 
 @app.exception_handler(StaleDataError)

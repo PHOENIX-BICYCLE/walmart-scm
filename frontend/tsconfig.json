@@ -14,7 +14,10 @@
     "strict": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
-    "noFallthroughCasesInSwitch": true
+    "noFallthroughCasesInSwitch": true,
+    "paths": {
+      "lucide-react": ["./node_modules/lucide-react", "./src/vendor/lucide-react.tsx"]
+    }
   },
   "include": ["src"]
 }

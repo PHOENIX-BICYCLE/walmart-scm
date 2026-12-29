@@ -15,7 +15,7 @@ from .engines.revision_form import (
     load_official_dropdowns,
     verify_revision_workbook,
 )
-from .models import Plan, PoLine
+from .models import Event, Plan, PoLine
 from .rbac import DOC, MINI, OPS, get, require
 from .writeoff import reverse
 
@@ -26,18 +26,27 @@ def d7(db, role, batch_id, changes=None):
     if summary(b)["market"] != "US":
         raise HTTPException(422, "D7 仅用于美国订单")
     dd = load_official_dropdowns()
+    delayed_ship = None
+    if not changes:
+        for ev in db.query(Event).filter_by(batch_id=b.id).order_by(Event.id):
+            if (ev.data or {}).get("new_ship_date"):
+                delayed_ship = str((ev.data or {})["new_ship_date"])
     rows = []
     for line in b.lines:
         x = db.get(PoLine, line["line_id"])
         if changes and str(x.id) not in changes:
             continue
         c = (changes or {}).get(str(x.id), {})
-        field = c.get("field", "Total Cartons Per Line")
+        if not c and delayed_ship and line["qty"] == x.qty_original and str(x.ship_date_latest) != delayed_ship:
+            field = "Supplier Ship Date"
+            value = delayed_ship
+        else:
+            field = c.get("field", "Total Cartons Per Line")
+            value = c.get("value", line["qty"])
         if field not in dd["fields"] or (
             "comment" in c and c["comment"] not in dd["comments"]
         ):
             raise HTTPException(422, "必须逐字匹配官方下拉")
-        value = c.get("value", line["qty"])
         if field == "Total Cartons Per Line" and (type(value) != int or value <= 0):
             raise HTTPException(422, "箱数无效")
         if field in ("Supplier Ship Date", "In Store Date"):
@@ -100,7 +109,7 @@ def d7(db, role, batch_id, changes=None):
         return final.read_bytes()
 
 
-def report(db, role, kind, batch_id=None, fmt="xlsx"):
+def report(db, role, kind, batch_id=None, fmt="xlsx", date_scope=None):
     if kind == "d7":
         return d7(db, role, batch_id)
     if kind == "return":
@@ -124,6 +133,26 @@ def report(db, role, kind, batch_id=None, fmt="xlsx"):
             "is_virtual",
             "ship_date",
         ]
+    elif kind == "po_list":
+        from .po_list import export_po_list_bytes
+
+        return export_po_list_bytes(db, role, batch_id=batch_id, fmt=fmt, date_scope=date_scope)
+    elif kind == "exceptions":
+        from .po_list import export_exceptions_bytes
+
+        return export_exceptions_bytes(db, role, snapshot_id=batch_id, fmt=fmt, date_scope=date_scope)
+    elif kind == "sample_orders":
+        from .po_list import export_clean_sample_line_level_bytes
+
+        return export_clean_sample_line_level_bytes(db, role, fmt=fmt)
+    elif kind == "change_orders":
+        from .po_list import export_change_sample_line_level_bytes
+
+        return export_change_sample_line_level_bytes(db, role, variant="changes", fmt=fmt)
+    elif kind == "silent_diff_orders":
+        from .po_list import export_change_sample_line_level_bytes
+
+        return export_change_sample_line_level_bytes(db, role, variant="silent_diff", fmt=fmt)
     else:
         raise HTTPException(404)
 

@@ -208,13 +208,83 @@ def download(content, kind, fmt="xlsx"):
 def export(
     db: DB,
     actor: Role,
-    kind: Literal["return", "customs", "d7"],
+    kind: Literal[
+        "return",
+        "customs",
+        "d7",
+        "po_list",
+        "exceptions",
+        "sample_orders",
+        "change_orders",
+        "silent_diff_orders",
+    ],
     batch_id: int | None = None,
     fmt: Literal["xlsx", "csv"] = "xlsx",
+    date_scope: str | None = None,
 ):
-    if kind != "customs" and not batch_id or kind == "d7" and fmt != "xlsx":
+    if (
+        kind
+        not in (
+            "customs",
+            "po_list",
+            "exceptions",
+            "sample_orders",
+            "change_orders",
+            "silent_diff_orders",
+        )
+        and not batch_id
+        or kind == "d7"
+        and fmt != "xlsx"
+    ):
         raise HTTPException(422, "请检查批次与格式")
-    return download(exp.report(db, actor, kind, batch_id, fmt), kind, fmt)
+    fname = {
+        "po_list": "FINAL_PO_LIST",
+        "exceptions": "EXCEPTION_TRIAGE_LIST",
+        "sample_orders": "NORMAL_FLOW_LINE_LEVEL_SAMPLE",
+        "change_orders": "ORDER_CHANGES_LINE_LEVEL_SAMPLE",
+        "silent_diff_orders": "SILENT_DIFF_423_LINE_LEVEL_SAMPLE",
+    }.get(kind, kind)
+    return download(exp.report(db, actor, kind, batch_id, fmt, date_scope=date_scope), fname, fmt)
+
+
+@router.post("/admin/reset-test-data")
+def admin_reset_test_data(db: DB, actor: Role):
+    from . import po_list as pl
+
+    return pl.reset_transactional_test_data(db, actor)
+
+
+@router.get("/feishu/po-list")
+def feishu_po_list(
+    db: DB,
+    actor: Role,
+    batch_id: int | None = None,
+    market: str | None = None,
+    factory: str | None = None,
+    date_scope: str | None = None,
+):
+    from . import po_list as pl
+
+    return pl.build_final_po_list(db, actor, batch_id=batch_id, market=market, factory=factory, date_scope=date_scope)
+
+
+@router.post("/feishu/sync-po-list")
+def feishu_sync_po_list(
+    db: DB,
+    actor: Role,
+    batch_id: int | None = None,
+    market: str | None = None,
+):
+    from . import po_list as pl
+
+    return pl.sync_po_list_feishu(db, actor, batch_id=batch_id, market=market)
+
+
+@router.get("/sla-warnings")
+def sla_warnings(db: DB, actor: Role):
+    from . import po_list as pl
+
+    return pl.manual_sla_warnings(db, actor)
 
 
 @router.post("/batches/{batch_id}/d7")
